@@ -52,6 +52,7 @@ namespace PyreP2P.Mod.Net
         private long _packetsReceived;
         private long _punchesSent;
         private long _keepalivesSent;
+        private string _lastSocketError;
 
         public bool IsOpen => _socket != null;
         public PunchState State => _punch != null ? _punch.State : PunchState.Unstarted;
@@ -67,6 +68,10 @@ namespace PyreP2P.Mod.Net
         public long PacketsReceived => _packetsReceived;
         public long PunchesSent => _punchesSent;
         public long KeepalivesSent => _keepalivesSent;
+        public long RawPacketsReceived => _punch != null ? _punch.RawPacketsReceived : 0;
+        public long ValidPunchesReceived => _punch != null ? _punch.ValidPunchesReceived : 0;
+        public long ForeignPacketsDropped => _punch != null ? _punch.ForeignPacketsDropped : 0;
+        public string LastSocketError => _lastSocketError;
 
         public StunUdpTransport(
             int localPort = 0,
@@ -151,7 +156,7 @@ namespace PyreP2P.Mod.Net
                 _punch.MarkWaitingForToken(_clock.ElapsedMilliseconds);
 
                 PeerLogger.Info(
-                    $"STUN discovery: Success={_stunResult.Success}, Server={_stunResult.ServerUsed ?? "<none>"}, Elapsed={_stunResult.ElapsedMs}ms, Public={publicV4?.ToString() ?? "<none>"}, LAN={lanEp?.ToString() ?? "<none>"}, IPv6={ipv6Ep?.ToString() ?? "<none>"}" +
+                    $"STUN discovery: Success={_stunResult.Success}, NatType={_stunResult.NatType}, Server={_stunResult.ServerUsed ?? "<none>"}, Secondary={_stunResult.SecondaryServerUsed ?? "<none>"} ({_stunResult.SecondaryPublicEndPoint?.ToString() ?? "<none>"}), Elapsed={_stunResult.ElapsedMs}ms, Public={publicV4?.ToString() ?? "<none>"}, LAN={lanEp?.ToString() ?? "<none>"}, IPv6={ipv6Ep?.ToString() ?? "<none>"}" +
                     (_stunResult.Success ? "" : $", Error={_stunResult.Error}"));
                 PeerLogger.Info($"Local Invite Token (len={LocalToken.Length}): {LocalToken}");
 
@@ -551,8 +556,9 @@ namespace PyreP2P.Mod.Net
 
                 _socket.SendTo(data, 0, length, SocketFlags.None, sendTarget);
             }
-            catch (SocketException)
+            catch (SocketException ex)
             {
+                _lastSocketError = ex.SocketErrorCode.ToString();
             }
             catch (ObjectDisposedException)
             {

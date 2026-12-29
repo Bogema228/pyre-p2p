@@ -9,6 +9,21 @@ using System.Threading;
 
 namespace PyreP2P.Mod.Net
 {
+    public enum NatMappingType
+    {
+        Unknown,
+        EndpointIndependent, // Cone NAT (same external port across STUN servers — hole-punch friendly)
+        Symmetric            // Symmetric NAT / CGNAT (external port changes per destination — VPN recommended)
+    }
+
+    public sealed class DirectEndpointOption
+    {
+        public string Label { get; set; }
+        public string EndpointText { get; set; }
+        public bool IsVpn { get; set; }
+        public bool IsPublic { get; set; }
+    }
+
     public struct StunServerEndpoint
     {
         public string Host;
@@ -27,8 +42,11 @@ namespace PyreP2P.Mod.Net
     {
         public bool Success { get; set; }
         public IPEndPoint PublicEndPoint { get; set; }
+        public IPEndPoint SecondaryPublicEndPoint { get; set; }
+        public NatMappingType NatType { get; set; } = NatMappingType.Unknown;
         public IPEndPoint StunServerAddress { get; set; }
         public string ServerUsed { get; set; }
+        public string SecondaryServerUsed { get; set; }
         public long ElapsedMs { get; set; }
         public string Error { get; set; }
     }
@@ -36,7 +54,7 @@ namespace PyreP2P.Mod.Net
     /// <summary>
     /// Minimal RFC 5389 / 8489 STUN Binding Request/Response client (pure managed C# UDP).
     /// Supports XOR-MAPPED-ADDRESS (0x0020 / legacy 0x8020) with fallback to MAPPED-ADDRESS (0x0001),
-    /// covering both IPv4 and IPv6 families.
+    /// dual-server Symmetric NAT detection, and VPN/LAN interface discovery for Direct IP:Port mode.
     /// </summary>
     public static class StunClient
     {
@@ -67,9 +85,6 @@ namespace PyreP2P.Mod.Net
             return tid;
         }
 
-        /// <summary>
-        /// Builds a 20-byte RFC 5389 STUN Binding Request with the given 12-byte transaction ID.
-        /// </summary>
         public static byte[] BuildBindingRequest(byte[] transactionId)
         {
             if (transactionId == null || transactionId.Length != TransactionIdLength)
@@ -78,25 +93,18 @@ namespace PyreP2P.Mod.Net
             }
 
             byte[] packet = new byte[HeaderLength];
-            // Message Type: 0x0001 (Binding Request)
             packet[0] = (byte)(BindingRequestType >> 8);
             packet[1] = (byte)(BindingRequestType & 0xFF);
-            // Message Length: 0 (no attributes)
             packet[2] = 0x00;
             packet[3] = 0x00;
-            // Magic Cookie: 0x2112A442
             packet[4] = (byte)((MagicCookie >> 24) & 0xFF);
             packet[5] = (byte)((MagicCookie >> 16) & 0xFF);
             packet[6] = (byte)((MagicCookie >> 8) & 0xFF);
             packet[7] = (byte)(MagicCookie & 0xFF);
-            // Transaction ID (12 bytes)
             Buffer.BlockCopy(transactionId, 0, packet, 8, TransactionIdLength);
             return packet;
         }
 
-        /// <summary>
-        /// Fast check for whether a datagram starts with a valid RFC 5389 STUN header (top 2 bits == 00 and Magic Cookie matches).
-        /// </summary>
         public static bool IsStunPacket(byte[] buffer, int length)
         {
             if (buffer == null || length < HeaderLength)
@@ -111,10 +119,6 @@ namespace PyreP2P.Mod.Net
             return cookie == MagicCookie;
         }
 
-        /// <summary>
-        /// Parses an RFC 5389 STUN Binding Success Response (0x0101), preferring XOR-MAPPED-ADDRESS
-        /// and falling back to MAPPED-ADDRESS. Validates Magic Cookie and Transaction ID (when expectedTransactionId != null).
-        /// </summary>
         public static bool TryParseBindingResponse(
             byte[] buffer,
             int length,
@@ -208,18 +212,13 @@ namespace PyreP2P.Mod.Net
 
             if (family == 0x01) // IPv4
             {
-                if (attrLen < 8)
-                {
-                    return false;
-                }
-
                 byte[] addr = new byte[4];
                 for (int i = 0; i < 4; i++)
                 {
                     byte b = packet[valueStart + 4 + i];
                     if (xor)
                     {
-                        b ^= packet[4 + i]; // Magic Cookie bytes
+                        b ^= packet[4 + i];
                     }
                     addr[i] = b;
                 }
@@ -239,7 +238,7 @@ namespace PyreP2P.Mod.Net
                     byte b = packet[valueStart + 4 + i];
                     if (xor)
                     {
-                        b ^= packet[4 + i]; // Magic Cookie (4 bytes) + Transaction ID (12 bytes)
+                        b ^= packet[4 + i];
                     }
                     addr[i] = b;
                 }
@@ -251,8 +250,24 @@ namespace PyreP2P.Mod.Net
         }
 
         /// <summary>
-        /// Queries the configured fallback list of public STUN servers on the caller's already-bound UDP socket
-        /// so the discovered NAT mapping corresponds to that exact local socket.
+        /// Classifies NAT mapping behavior by comparing external endpoints reported by two distinct STUN servers
+        /// queried from the exact same bound UDP socket.
+        /// </summary>
+        public static NatMappingType ClassifyNatMapping(IPEndPoint firstMapped, IPEndPoint secondMapped)
+        {
+            if (firstMapped == null || secondMapped == null)
+            {
+                return NatMappingType.Unknown;
+            }
+
+            return firstMapped.Port == secondMapped.Port && firstMapped.Address.Equals(secondMapped.Address)
+                ? NatMappingType.EndpointIndependent
+                : NatMappingType.Symmetric;
+        }
+
+        /// <summary>
+        /// Queries the configured fallback list of public STUN servers on the caller's already-bound UDP socket.
+        /// After the first server succeeds, probes a second distinct STUN server (short timeout) to detect Symmetric NAT.
         /// </summary>
         public static StunDiscoveryResult DiscoverPublicEndPoint(
             Socket udpSocket,
@@ -266,106 +281,157 @@ namespace PyreP2P.Mod.Net
 
             StunServerEndpoint[] serverList = (servers != null && servers.Length > 0) ? servers : DefaultServers;
             var totalSw = Stopwatch.StartNew();
-            byte[] recvBuf = new byte[512];
             var errors = new List<string>();
 
-            foreach (StunServerEndpoint server in serverList)
+            StunDiscoveryResult primary = null;
+            int primaryIndex = -1;
+
+            for (int i = 0; i < serverList.Length; i++)
             {
-                IPAddress resolvedIp = null;
-                try
+                if (TryQuerySingleServer(udpSocket, serverList[i], perServerTimeoutMs, out IPEndPoint mapped, out IPEndPoint resolvedServer, out string err))
                 {
-                    IPAddress[] addrs = Dns.GetHostAddresses(server.Host);
-                    for (int i = 0; i < addrs.Length; i++)
+                    primary = new StunDiscoveryResult
                     {
-                        if (addrs[i].AddressFamily == AddressFamily.InterNetwork)
-                        {
-                            resolvedIp = addrs[i];
-                            break;
-                        }
-                    }
+                        Success = true,
+                        PublicEndPoint = mapped,
+                        StunServerAddress = resolvedServer,
+                        ServerUsed = serverList[i].ToString(),
+                        ElapsedMs = totalSw.ElapsedMilliseconds
+                    };
+                    primaryIndex = i;
+                    break;
                 }
-                catch (Exception ex)
-                {
-                    errors.Add($"{server}: DNS failed ({ex.Message})");
-                    continue;
-                }
-
-                if (resolvedIp == null)
-                {
-                    errors.Add($"{server}: no IPv4 address");
-                    continue;
-                }
-
-                IPEndPoint targetEp = udpSocket.AddressFamily == AddressFamily.InterNetworkV6
-                    ? new IPEndPoint(resolvedIp.MapToIPv6(), server.Port)
-                    : new IPEndPoint(resolvedIp, server.Port);
-
-                byte[] tid = GenerateTransactionId();
-                byte[] request = BuildBindingRequest(tid);
-
-                var serverSw = Stopwatch.StartNew();
-                long lastSendMs = -1000;
-                int attempts = 0;
-
-                while (serverSw.ElapsedMilliseconds < perServerTimeoutMs)
-                {
-                    if (attempts < 3 && serverSw.ElapsedMilliseconds - lastSendMs >= 500)
-                    {
-                        try
-                        {
-                            udpSocket.SendTo(request, 0, request.Length, SocketFlags.None, targetEp);
-                            lastSendMs = serverSw.ElapsedMilliseconds;
-                            attempts++;
-                        }
-                        catch (SocketException ex)
-                        {
-                            errors.Add($"{server}: SendTo failed ({ex.SocketErrorCode})");
-                            break;
-                        }
-                    }
-
-                    try
-                    {
-                        while (udpSocket.Available > 0)
-                        {
-                            EndPoint sender = udpSocket.AddressFamily == AddressFamily.InterNetworkV6
-                                ? new IPEndPoint(IPAddress.IPv6Any, 0)
-                                : new IPEndPoint(IPAddress.Any, 0);
-                            int n = udpSocket.ReceiveFrom(recvBuf, 0, recvBuf.Length, SocketFlags.None, ref sender);
-                            if (TryParseBindingResponse(recvBuf, n, tid, out IPEndPoint mapped))
-                            {
-                                return new StunDiscoveryResult
-                                {
-                                    Success = true,
-                                    PublicEndPoint = mapped,
-                                    StunServerAddress = new IPEndPoint(resolvedIp, server.Port),
-                                    ServerUsed = server.ToString(),
-                                    ElapsedMs = totalSw.ElapsedMilliseconds
-                                };
-                            }
-                        }
-                    }
-                    catch (SocketException ex) when (ex.SocketErrorCode == SocketError.WouldBlock || ex.SocketErrorCode == SocketError.ConnectionReset)
-                    {
-                    }
-
-                    Thread.Sleep(10);
-                }
-
-                errors.Add($"{server}: timed out after {perServerTimeoutMs}ms");
+                errors.Add(err);
             }
 
-            return new StunDiscoveryResult
+            if (primary == null)
             {
-                Success = false,
-                ElapsedMs = totalSw.ElapsedMilliseconds,
-                Error = string.Join("; ", errors)
-            };
+                return new StunDiscoveryResult
+                {
+                    Success = false,
+                    ElapsedMs = totalSw.ElapsedMilliseconds,
+                    Error = string.Join("; ", errors)
+                };
+            }
+
+            // Secondary probe on a different STUN server to detect Symmetric NAT / CGNAT
+            for (int j = 0; j < serverList.Length; j++)
+            {
+                if (j == primaryIndex)
+                {
+                    continue;
+                }
+                if (string.Equals(serverList[j].Host, serverList[primaryIndex].Host, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (TryQuerySingleServer(udpSocket, serverList[j], 900, out IPEndPoint secondMapped, out _, out _))
+                {
+                    primary.SecondaryPublicEndPoint = secondMapped;
+                    primary.SecondaryServerUsed = serverList[j].ToString();
+                    primary.NatType = ClassifyNatMapping(primary.PublicEndPoint, secondMapped);
+                    primary.ElapsedMs = totalSw.ElapsedMilliseconds;
+                    break;
+                }
+            }
+
+            return primary;
         }
 
-        /// <summary>
-        /// Sends a single fire-and-forget STUN Binding Request to keep the router's NAT pinhole alive.
-        /// </summary>
+        private static bool TryQuerySingleServer(
+            Socket udpSocket,
+            StunServerEndpoint server,
+            int timeoutMs,
+            out IPEndPoint mappedEndPoint,
+            out IPEndPoint resolvedServerEp,
+            out string error)
+        {
+            mappedEndPoint = null;
+            resolvedServerEp = null;
+            error = null;
+
+            IPAddress resolvedIp = null;
+            try
+            {
+                IPAddress[] addrs = Dns.GetHostAddresses(server.Host);
+                for (int i = 0; i < addrs.Length; i++)
+                {
+                    if (addrs[i].AddressFamily == AddressFamily.InterNetwork)
+                    {
+                        resolvedIp = addrs[i];
+                        break;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                error = $"{server}: DNS failed ({ex.Message})";
+                return false;
+            }
+
+            if (resolvedIp == null)
+            {
+                error = $"{server}: no IPv4 address";
+                return false;
+            }
+
+            resolvedServerEp = new IPEndPoint(resolvedIp, server.Port);
+            IPEndPoint targetEp = udpSocket.AddressFamily == AddressFamily.InterNetworkV6
+                ? new IPEndPoint(resolvedIp.MapToIPv6(), server.Port)
+                : resolvedServerEp;
+
+            byte[] tid = GenerateTransactionId();
+            byte[] request = BuildBindingRequest(tid);
+            byte[] recvBuf = new byte[512];
+
+            var serverSw = Stopwatch.StartNew();
+            long lastSendMs = -1000;
+            int attempts = 0;
+
+            while (serverSw.ElapsedMilliseconds < timeoutMs)
+            {
+                if (attempts < 3 && serverSw.ElapsedMilliseconds - lastSendMs >= 450)
+                {
+                    try
+                    {
+                        udpSocket.SendTo(request, 0, request.Length, SocketFlags.None, targetEp);
+                        lastSendMs = serverSw.ElapsedMilliseconds;
+                        attempts++;
+                    }
+                    catch (SocketException ex)
+                    {
+                        error = $"{server}: SendTo failed ({ex.SocketErrorCode})";
+                        return false;
+                    }
+                }
+
+                try
+                {
+                    while (udpSocket.Available > 0)
+                    {
+                        EndPoint sender = udpSocket.AddressFamily == AddressFamily.InterNetworkV6
+                            ? new IPEndPoint(IPAddress.IPv6Any, 0)
+                            : new IPEndPoint(IPAddress.Any, 0);
+                        int n = udpSocket.ReceiveFrom(recvBuf, 0, recvBuf.Length, SocketFlags.None, ref sender);
+                        if (TryParseBindingResponse(recvBuf, n, tid, out IPEndPoint mapped))
+                        {
+                            mappedEndPoint = mapped;
+                            return true;
+                        }
+                    }
+                }
+                catch (SocketException ex) when (ex.SocketErrorCode == SocketError.WouldBlock || ex.SocketErrorCode == SocketError.ConnectionReset)
+                {
+                }
+
+                Thread.Sleep(10);
+            }
+
+            error = $"{server}: timed out after {timeoutMs}ms";
+            return false;
+        }
+
         public static bool SendKeepalive(Socket udpSocket, IPEndPoint stunServerAddress)
         {
             if (udpSocket == null || stunServerAddress == null)
@@ -392,14 +458,148 @@ namespace PyreP2P.Mod.Net
         }
 
         /// <summary>
-        /// Detects the best non-loopback local LAN IPv4 address (and optional global IPv6 address) for candidate exchange.
+        /// Builds prioritized Direct IP:Port options for the Lobby overlay:
+        /// 1. Active VPN virtual LAN IPs (Tailscale, Radmin VPN, ZeroTier, Hamachi, WireGuard/OpenVPN)
+        /// 2. Public IP:Port (from STUN, useful if router has port-forwarding or UPnP)
+        /// 3. Local LAN IPv4:Port (for same-Wi-Fi / same-router play)
         /// </summary>
+        public static List<DirectEndpointOption> BuildDirectEndpointOptions(int boundPort, IPEndPoint publicEndPoint)
+        {
+            var list = new List<DirectEndpointOption>(6);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            // 1. Scan active virtual VPN interfaces first
+            try
+            {
+                foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (nic.OperationalStatus != OperationalStatus.Up ||
+                        nic.NetworkInterfaceType == NetworkInterfaceType.Loopback)
+                    {
+                        continue;
+                    }
+
+                    foreach (UnicastIPAddressInformation uni in nic.GetIPProperties().UnicastAddresses)
+                    {
+                        IPAddress addr = uni.Address;
+                        if (addr.AddressFamily != AddressFamily.InterNetwork || IPAddress.IsLoopback(addr))
+                        {
+                            continue;
+                        }
+
+                        string vpnTag = ClassifyVpnInterface(nic.Name, nic.Description, addr);
+                        if (vpnTag != null)
+                        {
+                            string ep = $"{addr}:{boundPort}";
+                            if (seen.Add(ep))
+                            {
+                                list.Add(new DirectEndpointOption
+                                {
+                                    Label = vpnTag,
+                                    EndpointText = ep,
+                                    IsVpn = true
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            // 2. Public IP:Port from STUN
+            if (publicEndPoint != null && publicEndPoint.AddressFamily == AddressFamily.InterNetwork)
+            {
+                string pub = $"{publicEndPoint.Address}:{publicEndPoint.Port}";
+                if (seen.Add(pub))
+                {
+                    list.Add(new DirectEndpointOption
+                    {
+                        Label = "Public",
+                        EndpointText = pub,
+                        IsPublic = true
+                    });
+                }
+            }
+
+            // 3. Default LAN IPv4
+            DetectLocalAddresses(out IPAddress lanV4, out _);
+            if (lanV4 != null)
+            {
+                string lan = $"{lanV4}:{boundPort}";
+                if (seen.Add(lan))
+                {
+                    list.Add(new DirectEndpointOption
+                    {
+                        Label = "LAN",
+                        EndpointText = lan
+                    });
+                }
+            }
+
+            if (list.Count == 0)
+            {
+                list.Add(new DirectEndpointOption
+                {
+                    Label = "Loopback",
+                    EndpointText = $"127.0.0.1:{boundPort}"
+                });
+            }
+
+            return list;
+        }
+
+        public static string ClassifyVpnInterface(string name, string description, IPAddress ip)
+        {
+            if (ip == null || ip.AddressFamily != AddressFamily.InterNetwork)
+            {
+                return null;
+            }
+
+            byte[] b = ip.GetAddressBytes();
+            string combined = ((name ?? "") + " " + (description ?? "")).ToLowerInvariant();
+
+            if (combined.Contains("tailscale") || (b[0] == 100 && (b[1] & 0xC0) == 64))
+            {
+                return "Tailscale VPN";
+            }
+            if (combined.Contains("radmin") || b[0] == 26)
+            {
+                return "Radmin VPN";
+            }
+            if (combined.Contains("zerotier"))
+            {
+                return "ZeroTier VPN";
+            }
+            if (combined.Contains("hamachi") || b[0] == 25)
+            {
+                return "Hamachi VPN";
+            }
+            if (combined.Contains("wireguard") || combined.Contains("wintun") || combined.Contains("openvpn") || combined.Contains("tap-windows"))
+            {
+                return "VPN";
+            }
+            return null;
+        }
+
+        public static bool IsPrivateLanIPv4(IPAddress ip)
+        {
+            if (ip == null || ip.AddressFamily != AddressFamily.InterNetwork)
+            {
+                return false;
+            }
+            byte[] b = ip.GetAddressBytes();
+            return (b[0] == 192 && b[1] == 168) ||
+                   (b[0] == 10) ||
+                   (b[0] == 172 && b[1] >= 16 && b[1] <= 31);
+        }
+
         public static void DetectLocalAddresses(out IPAddress lanIPv4, out IPAddress globalIPv6)
         {
             lanIPv4 = null;
             globalIPv6 = null;
 
-            // Preferred IPv4 via OS routing table (UDP connect does not send packets)
             try
             {
                 using (var probe = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp))
@@ -435,7 +635,7 @@ namespace PyreP2P.Mod.Net
                             !IPAddress.IsLoopback(addr))
                         {
                             byte[] b = addr.GetAddressBytes();
-                            if (!(b[0] == 169 && b[1] == 254)) // Skip APIPA link-local
+                            if (!(b[0] == 169 && b[1] == 254))
                             {
                                 lanIPv4 = addr;
                             }
@@ -448,7 +648,6 @@ namespace PyreP2P.Mod.Net
                                  !addr.IsIPv6Teredo)
                         {
                             byte[] b = addr.GetAddressBytes();
-                            // Exclude ULA (fc00::/7); keep global unicast (2000::/3)
                             if ((b[0] & 0xE0) == 0x20)
                             {
                                 globalIPv6 = addr;

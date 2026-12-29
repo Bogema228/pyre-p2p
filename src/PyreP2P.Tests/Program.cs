@@ -47,6 +47,8 @@ namespace PyreP2P.Tests
             RunTest("PacketCodec v2 Handshake BarrierId & MeasuredRttMs round-trip", TestPacketCodecHandshakeV2);
             RunTest("PacketCodec v2 InputBundle with CursorX/CursorY & menu bits", TestPacketCodecInputBundleWithCursor);
             RunTest("PacketCodec v2 Ping/Pong and Disconnect round-trip", TestPacketCodecPingPongDisconnect);
+            RunTest("PunchStateMachine forwards Ping, Pong, and Disconnect in Connected state", TestPunchForwardsPingPongDisconnect);
+            RunTest("StunClient Symmetric vs Cone NAT classification & VPN adapter detection", TestNatAndVpnClassification);
 
             Console.WriteLine();
             Console.WriteLine($"Summary: {_passed} passed, {_failed} failed.");
@@ -706,6 +708,45 @@ namespace PyreP2P.Tests
             Assert(PacketCodec.TryReadDisconnect(buf, dn, out DisconnectPacket decDisc), "Read Disconnect");
             AssertEqual((byte)0, decDisc.PeerId, "Disconnect PeerId");
             AssertEqual((byte)3, decDisc.Reason, "Disconnect Reason");
+        }
+
+        private static void TestPunchForwardsPingPongDisconnect()
+        {
+            var ep = new IPEndPoint(IPAddress.Parse("100.64.0.10"), 55555);
+            var sm = new PunchStateMachine(0x1111u);
+            sm.ConnectDirect(ep);
+
+            byte[] buf = new byte[PacketCodec.MaxPacketSize];
+
+            int nPing = PacketCodec.WritePing(buf, new PingPacket { Type = PacketType.Ping, PeerId = 1, Sequence = 1, TimestampTicks = 12345 });
+            sm.OnPacketReceived(buf, nPing, ep, out _, out _, out _, out bool passPing);
+            Assert(passPing, "Ping must pass through PunchStateMachine to game/lobby layer");
+
+            int nPong = PacketCodec.WritePing(buf, new PingPacket { Type = PacketType.Pong, PeerId = 1, Sequence = 1, TimestampTicks = 12345 });
+            sm.OnPacketReceived(buf, nPong, ep, out _, out _, out _, out bool passPong);
+            Assert(passPong, "Pong must pass through PunchStateMachine to game/lobby layer");
+
+            int nDisc = PacketCodec.WriteDisconnect(buf, new DisconnectPacket { PeerId = 1, Reason = 1 });
+            sm.OnPacketReceived(buf, nDisc, ep, out _, out _, out _, out bool passDisc);
+            Assert(passDisc, "Disconnect must pass through PunchStateMachine to game/lobby layer");
+        }
+
+        private static void TestNatAndVpnClassification()
+        {
+            var ep1 = new IPEndPoint(IPAddress.Parse("31.172.136.88"), 58800);
+            var ep2Same = new IPEndPoint(IPAddress.Parse("31.172.136.88"), 58800);
+            var ep2Diff = new IPEndPoint(IPAddress.Parse("31.172.136.88"), 58801);
+
+            AssertEqual(NatMappingType.EndpointIndependent, StunClient.ClassifyNatMapping(ep1, ep2Same), "Same port -> Cone NAT");
+            AssertEqual(NatMappingType.Symmetric, StunClient.ClassifyNatMapping(ep1, ep2Diff), "Different port -> Symmetric NAT");
+            AssertEqual(NatMappingType.Unknown, StunClient.ClassifyNatMapping(ep1, null), "Missing second -> Unknown");
+
+            AssertEqual("Tailscale VPN", StunClient.ClassifyVpnInterface("Tailscale", "Tailscale Tunnel", IPAddress.Parse("100.88.12.5")), "Tailscale");
+            AssertEqual("Radmin VPN", StunClient.ClassifyVpnInterface("Radmin VPN", "Famatech Radmin", IPAddress.Parse("26.14.22.9")), "Radmin");
+            AssertEqual("ZeroTier VPN", StunClient.ClassifyVpnInterface("ZeroTier One", "ZeroTier Virtual Port", IPAddress.Parse("10.147.20.4")), "ZeroTier");
+            Assert(StunClient.ClassifyVpnInterface("Ethernet", "Intel Gigabit", IPAddress.Parse("192.168.0.102")) == null, "Normal LAN is not VPN");
+            Assert(StunClient.IsPrivateLanIPv4(IPAddress.Parse("192.168.1.44")), "192.168.1.44 is private LAN");
+            Assert(!StunClient.IsPrivateLanIPv4(IPAddress.Parse("100.88.12.5")), "Tailscale CGNAT IP is not private LAN");
         }
     }
 }

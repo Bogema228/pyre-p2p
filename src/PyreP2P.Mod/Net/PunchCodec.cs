@@ -22,7 +22,8 @@ namespace PyreP2P.Mod.Net
         LanIPv4       = 2,
         IPv6          = 3,
         PeerReflexive = 4,
-        Direct        = 5
+        Direct        = 5,
+        PortScan      = 6
     }
 
     public struct PunchCandidate
@@ -47,7 +48,7 @@ namespace PyreP2P.Mod.Net
 
     /// <summary>
     /// Binary codec for lightweight 13-byte UDP hole-punching packets (Punch = 10, PunchAck = 11).
-    /// Shares magic 'P','Y' + version 1 with PacketCodec using disjoint PacketType values.
+    /// Shares magic 'P','Y' with PacketCodec using disjoint PacketType values.
     /// </summary>
     public static class PunchCodec
     {
@@ -104,9 +105,14 @@ namespace PyreP2P.Mod.Net
             buf[o++] = (byte)((v >> 24) & 0xFF);
         }
 
+        private static uint ReadUInt32LE(byte[] buf, int offset)
+        {
+            return (uint)(buf[offset] | (buf[offset + 1] << 8) | (buf[offset + 2] << 16) | (buf[offset + 3] << 24));
+        }
+
         private static uint ReadUInt32LE(byte[] buf, ref int o)
         {
-            uint v = (uint)(buf[o] | (buf[o + 1] << 8) | (buf[o + 2] << 16) | (buf[o + 3] << 24));
+            uint v = ReadUInt32LE(buf, o);
             o += 4;
             return v;
         }
@@ -114,19 +120,22 @@ namespace PyreP2P.Mod.Net
 
     /// <summary>
     /// Pure, socket-independent state machine governing NAT keepalive cadence, 200ms simultaneous
-    /// hole-punching, 60s timeout, endpoint locking on first valid PunchAck, and deterministic role resolution.
+    /// hole-punching (with optional sequential port-offset fallback), 60s timeout, endpoint locking
+    /// on first valid PunchAck, upper-layer packet forwarding, and deterministic role resolution.
     /// </summary>
     public sealed class PunchStateMachine
     {
         public const long PunchIntervalMs = 200;
         public const long PunchTimeoutMs = 60000;
         public const long KeepaliveIntervalMs = 15000;
+        public const long PortScanActivationMs = 4000;
 
-        private readonly List<PunchCandidate> _candidates = new List<PunchCandidate>(4);
+        private readonly List<PunchCandidate> _candidates = new List<PunchCandidate>(8);
         private long _punchStartMs;
         private long _lastPunchSendMs = long.MinValue;
         private long _lastKeepaliveMs = long.MinValue;
         private IPEndPoint _lastValidPunchSender;
+        private bool _portScanAdded;
 
         public uint LocalSessionId { get; }
         public uint RemoteSessionId { get; private set; }
@@ -134,6 +143,12 @@ namespace PyreP2P.Mod.Net
         public IPEndPoint LockedRemoteEndPoint { get; private set; }
         public PunchCandidateTag LockedCandidateTag { get; private set; } = PunchCandidateTag.Unknown;
         public IReadOnlyList<PunchCandidate> Candidates => _candidates;
+
+        // Diagnostics for troubleshooting firewall/NAT issues
+        public long RawPacketsReceived { get; private set; }
+        public long StunPacketsReceived { get; private set; }
+        public long ValidPunchesReceived { get; private set; }
+        public long ForeignPacketsDropped { get; private set; }
 
         public PunchStateMachine(uint localSessionId)
         {
@@ -172,6 +187,7 @@ namespace PyreP2P.Mod.Net
             _punchStartMs = nowMs;
             _lastPunchSendMs = long.MinValue;
             _lastValidPunchSender = null;
+            _portScanAdded = false;
             LockedRemoteEndPoint = null;
             LockedCandidateTag = PunchCandidateTag.Unknown;
         }
@@ -213,11 +229,34 @@ namespace PyreP2P.Mod.Net
             {
                 return false;
             }
-            if ((nowMs - _punchStartMs) >= PunchTimeoutMs)
+
+            long elapsed = nowMs - _punchStartMs;
+            if (elapsed >= PunchTimeoutMs)
             {
                 State = PunchState.TimedOut;
                 return false;
             }
+
+            // If primary Public/LAN punches haven't connected after 4s, add small sequential port offsets (+/-1, +/-2)
+            // around the remote PublicIPv4 candidate to help punch through simple sequential Symmetric NATs.
+            if (!_portScanAdded && elapsed >= PortScanActivationMs)
+            {
+                _portScanAdded = true;
+                IPEndPoint pub = FindPublicIPv4Candidate();
+                if (pub != null)
+                {
+                    int[] offsets = { 1, -1, 2, -2 };
+                    for (int i = 0; i < offsets.Length; i++)
+                    {
+                        int p = pub.Port + offsets[i];
+                        if (p >= 1024 && p <= 65535)
+                        {
+                            AddCandidateIfMissing(new IPEndPoint(pub.Address, p), PunchCandidateTag.PortScan);
+                        }
+                    }
+                }
+            }
+
             if (_lastPunchSendMs == long.MinValue || (nowMs - _lastPunchSendMs) >= PunchIntervalMs)
             {
                 _lastPunchSendMs = nowMs;
@@ -249,11 +288,13 @@ namespace PyreP2P.Mod.Net
                 return;
             }
 
+            RawPacketsReceived++;
             IPEndPoint sender = NormalizeEndPoint(rawSender);
 
             // Consume STUN responses (e.g. from 15s NAT keepalives) silently
             if (StunClient.IsStunPacket(data, length))
             {
+                StunPacketsReceived++;
                 return;
             }
 
@@ -262,14 +303,18 @@ namespace PyreP2P.Mod.Net
             {
                 if (State != PunchState.Punching && State != PunchState.Connected)
                 {
+                    ForeignPacketsDropped++;
                     return;
                 }
 
                 // Strictly verify both session IDs to reject stray internet UDP traffic
                 if (punch.SenderSessionId != RemoteSessionId || punch.TargetSessionId != LocalSessionId)
                 {
+                    ForeignPacketsDropped++;
                     return;
                 }
+
+                ValidPunchesReceived++;
 
                 if (!punch.IsAck)
                 {
@@ -298,9 +343,8 @@ namespace PyreP2P.Mod.Net
                 }
             }
 
-            // Handle upper-layer lockstep game packets (Hello / HelloAck / InputBundle)
-            if (PacketCodec.TryPeekType(data, length, out PacketType gameType) &&
-                (gameType == PacketType.Hello || gameType == PacketType.HelloAck || gameType == PacketType.InputBundle))
+            // Handle ALL upper-layer lockstep game packets (Hello / HelloAck / InputBundle / Ping / Pong / Disconnect)
+            if (PacketCodec.TryPeekType(data, length, out PacketType gameType) && IsGamePacketType(gameType))
             {
                 if (State == PunchState.Connected)
                 {
@@ -308,12 +352,16 @@ namespace PyreP2P.Mod.Net
                     {
                         passToGame = true;
                     }
+                    else
+                    {
+                        ForeignPacketsDropped++;
+                    }
                     return;
                 }
 
                 if (State == PunchState.Punching)
                 {
-                    // If remote already locked on our PunchAck and transitioned to sending Hello, lock on immediately
+                    // If remote already locked on our PunchAck and transitioned to sending Hello/Ping, lock on immediately
                     // provided the sender matches a known candidate or previously authenticated Punch sender.
                     bool known = (_lastValidPunchSender != null && EndpointsEqual(sender, _lastValidPunchSender)) ||
                                  HasCandidate(sender);
@@ -327,8 +375,25 @@ namespace PyreP2P.Mod.Net
                         ackTag = LockedCandidateTag;
                         passToGame = true;
                     }
+                    else
+                    {
+                        ForeignPacketsDropped++;
+                    }
+                    return;
                 }
             }
+
+            ForeignPacketsDropped++;
+        }
+
+        private static bool IsGamePacketType(PacketType type)
+        {
+            return type == PacketType.Hello ||
+                   type == PacketType.HelloAck ||
+                   type == PacketType.InputBundle ||
+                   type == PacketType.Ping ||
+                   type == PacketType.Pong ||
+                   type == PacketType.Disconnect;
         }
 
         /// <summary>
@@ -351,6 +416,18 @@ namespace PyreP2P.Mod.Net
                 return localIsHostHint;
             }
             return localSessionId < remoteSessionId;
+        }
+
+        private IPEndPoint FindPublicIPv4Candidate()
+        {
+            for (int i = 0; i < _candidates.Count; i++)
+            {
+                if (_candidates[i].Tag == PunchCandidateTag.PublicIPv4)
+                {
+                    return _candidates[i].EndPoint;
+                }
+            }
+            return null;
         }
 
         private void AddCandidateIfMissing(IPEndPoint ep, PunchCandidateTag tag)

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Net;
 using System.Threading;
@@ -49,6 +50,7 @@ namespace PyreP2P.Mod.UI
 
         private static readonly RectangleF DirectRoleHostRect = new RectangleF(440, 565, 230, 48);
         private static readonly RectangleF DirectRoleJoinRect = new RectangleF(690, 565, 230, 48);
+        private static readonly RectangleF DirectCycleIpRect = new RectangleF(950, 565, 310, 48);
 
         private static readonly RectangleF DelayDecBtnRect = new RectangleF(440, 645, 70, 54);
         private static readonly RectangleF DelayValBoxRect = new RectangleF(525, 645, 360, 54);
@@ -80,6 +82,10 @@ namespace PyreP2P.Mod.UI
 
         private string _localCode = string.Empty;
         private string _localDirectEndpoint = string.Empty;
+        private string _localDirectLabel = "LAN";
+        private List<DirectEndpointOption> _directOptions = new List<DirectEndpointOption>();
+        private int _directOptionIndex;
+        private IPAddress _localLanIp;
         private string _stunSummary = "Discovering NAT...";
         private string _copyFeedback = string.Empty;
         private long _copyFeedbackExpiryMs;
@@ -142,6 +148,10 @@ namespace PyreP2P.Mod.UI
 
                 _localCode = string.Empty;
                 _localDirectEndpoint = string.Empty;
+                _localDirectLabel = "LAN";
+                _directOptions = new List<DirectEndpointOption>();
+                _directOptionIndex = 0;
+                _localLanIp = null;
                 _stunSummary = "Discovering NAT via STUN...";
                 _copyFeedback = string.Empty;
                 _remoteInput = string.Empty;
@@ -203,6 +213,9 @@ namespace PyreP2P.Mod.UI
 
                 StunClient.DetectLocalAddresses(out IPAddress lanV4, out _);
                 string lanStr = lanV4 != null ? $"{lanV4}:{transport.BoundLocalPort}" : $"127.0.0.1:{transport.BoundLocalPort}";
+                List<DirectEndpointOption> directOpts = StunClient.BuildDirectEndpointOptions(
+                    transport.BoundLocalPort,
+                    transport.StunResult?.PublicEndPoint);
 
                 lock (_sync)
                 {
@@ -213,14 +226,30 @@ namespace PyreP2P.Mod.UI
                     }
 
                     _localCode = transport.LocalToken ?? string.Empty;
-                    _localDirectEndpoint = lanStr;
+                    _localLanIp = lanV4;
+                    _directOptions = directOpts;
+                    _directOptionIndex = 0;
+                    _localDirectEndpoint = directOpts.Count > 0 ? directOpts[0].EndpointText : lanStr;
+                    _localDirectLabel = directOpts.Count > 0 ? directOpts[0].Label : "LAN";
 
                     StunDiscoveryResult stun = transport.StunResult;
                     if (stun != null && stun.Success)
                     {
-                        _stunSummary = $"STUN OK via {stun.ServerUsed} ({stun.ElapsedMs} ms) | Public {stun.PublicEndPoint} | LAN {lanStr}";
-                        _statusText = "Ready — share your code and paste your opponent's code";
-                        _statusColor = OverlayRenderer.TextGreen;
+                        string natLabel = stun.NatType == NatMappingType.Symmetric
+                            ? "NAT: Symmetric/CGNAT (VPN recommended)"
+                            : (stun.NatType == NatMappingType.EndpointIndependent ? "NAT: Cone (P2P-ready)" : "NAT: Checked");
+                        _stunSummary = $"STUN OK ({stun.ElapsedMs} ms) | {natLabel} | Public {stun.PublicEndPoint}";
+
+                        if (stun.NatType == NatMappingType.Symmetric)
+                        {
+                            _statusText = "Symmetric NAT/CGNAT detected — try Connect, or use Tailscale/Radmin/ZeroTier in Direct IP:Port";
+                            _statusColor = OverlayRenderer.TextAmber;
+                        }
+                        else
+                        {
+                            _statusText = "Ready — share your code and paste your opponent's code";
+                            _statusColor = OverlayRenderer.TextGreen;
+                        }
                     }
                     else
                     {
@@ -231,7 +260,7 @@ namespace PyreP2P.Mod.UI
                     }
 
                     _phase = LobbyPhase.Ready;
-                    PeerLogger.Info($"[LOBBY] Discovery finished: {_stunSummary} | LocalToken={_localCode}");
+                    PeerLogger.Info($"[LOBBY] Discovery finished: {_stunSummary} | DirectDefault={_localDirectLabel}:{_localDirectEndpoint} | LocalToken={_localCode}");
                 }
             }
             catch (Exception ex)
@@ -327,9 +356,13 @@ namespace PyreP2P.Mod.UI
                     else if (_transport.State == PunchState.TimedOut || elapsedSec >= 60)
                     {
                         _phase = LobbyPhase.Failed;
-                        _statusText = "Hole-punch timed out (60s) — retry or use Direct IP:Port (ZeroTier/Tailscale)";
+                        string diagHint = _transport.RawPacketsReceived == 0
+                            ? "0 UDP replies received (Symmetric NAT/CGNAT or Windows Firewall) — use VPN in Direct IP:Port"
+                            : "Hole-punch timed out (60s) — retry or use Direct IP:Port (ZeroTier/Tailscale/Radmin)";
+                        _statusText = diagHint;
                         _statusColor = OverlayRenderer.TextRed;
-                        PeerLogger.Error("[LOBBY] Hole-punch timed out after 60s.");
+                        PeerLogger.Error(
+                            $"[LOBBY] Hole-punch timed out after 60s. [STUN_DIAG] PunchesSent={_transport.PunchesSent}, RawRecv={_transport.RawPacketsReceived}, ValidPunches={_transport.ValidPunchesReceived}, ForeignDropped={_transport.ForeignPacketsDropped}, Keepalives={_transport.KeepalivesSent}, NatType={_transport.StunResult?.NatType}, LastSockErr={_transport.LastSocketError ?? "none"}");
                     }
                     else
                     {
@@ -448,7 +481,7 @@ namespace PyreP2P.Mod.UI
                 return;
             }
 
-            // Direct mode Host/Join toggle
+            // Direct mode Host/Join toggle & interface cycler
             if (_directMode)
             {
                 if (OverlayRenderer.Contains(DirectRoleHostRect, pt))
@@ -459,6 +492,14 @@ namespace PyreP2P.Mod.UI
                 if (OverlayRenderer.Contains(DirectRoleJoinRect, pt))
                 {
                     _directIsHost = false;
+                    return;
+                }
+                if (_directOptions != null && _directOptions.Count > 1 && OverlayRenderer.Contains(DirectCycleIpRect, pt))
+                {
+                    _directOptionIndex = (_directOptionIndex + 1) % _directOptions.Count;
+                    _localDirectEndpoint = _directOptions[_directOptionIndex].EndpointText;
+                    _localDirectLabel = _directOptions[_directOptionIndex].Label;
+                    PeerLogger.Info($"[LOBBY] Switched Direct IP option -> {_localDirectLabel}: {_localDirectEndpoint}");
                     return;
                 }
             }
@@ -499,14 +540,22 @@ namespace PyreP2P.Mod.UI
                 if (StunUdpTransport.TryParseDirectEndPoint(pasted, out IPEndPoint ep))
                 {
                     _remoteInputValid = true;
-                    _remoteValidationText = $"Ready: Direct UDP {ep}";
-                    _remoteValidationColor = OverlayRenderer.TextGreen;
+                    if (IsDifferentPrivateLanSubnet(ep.Address, _localLanIp))
+                    {
+                        _remoteValidationText = $"Ready ({ep}) — WARNING: private LAN IP on different subnet; use VPN IP over internet!";
+                        _remoteValidationColor = OverlayRenderer.TextAmber;
+                    }
+                    else
+                    {
+                        _remoteValidationText = $"Ready: Direct UDP {ep}";
+                        _remoteValidationColor = OverlayRenderer.TextGreen;
+                    }
                     PeerLogger.Info($"[LOBBY] Validated direct endpoint from clipboard: {ep}");
                 }
                 else
                 {
                     _remoteInputValid = false;
-                    _remoteValidationText = "Invalid IP:Port — expected e.g. 192.168.1.50:54321 or [ipv6]:54321";
+                    _remoteValidationText = "Invalid IP:Port — expected e.g. 100.x.y.z:54321 or 26.x.y.z:54321";
                     _remoteValidationColor = OverlayRenderer.TextRed;
                 }
                 return;
@@ -626,12 +675,16 @@ namespace PyreP2P.Mod.UI
             }
 
             long elapsedMs = _handshakeStopwatch.ElapsedMilliseconds;
-            if (elapsedMs > 15000)
+            int handshakeTimeoutMs = _directMode ? 30000 : 15000;
+            if (elapsedMs > handshakeTimeoutMs)
             {
                 _phase = LobbyPhase.Failed;
-                _statusText = "Handshake timed out (15s) — opponent may have cancelled";
+                _statusText = _directMode
+                    ? $"Direct handshake timed out ({handshakeTimeoutMs / 1000}s) — check VPN IP, port, Host/Join roles, and firewall"
+                    : "Handshake timed out (15s) — opponent may have cancelled";
                 _statusColor = OverlayRenderer.TextRed;
-                PeerLogger.Error("[LOBBY] Lobby handshake timed out after 15s.");
+                PeerLogger.Error(
+                    $"[LOBBY] Lobby handshake timed out after {handshakeTimeoutMs / 1000}s. [STUN_DIAG] Direct={_directMode}, Remote={_transport.LockedRemoteEndPoint}, RawRecv={_transport.RawPacketsReceived}, ForeignDropped={_transport.ForeignPacketsDropped}, LastSockErr={_transport.LastSocketError ?? "none"}");
                 return;
             }
 
@@ -862,6 +915,9 @@ namespace PyreP2P.Mod.UI
             int delaySel;
             string localCode;
             string localDirect;
+            string localDirectLabel;
+            int directOptionCount;
+            int directOptionIdx;
             string stunSummary;
             string copyFeedback;
             string remoteInput;
@@ -885,6 +941,9 @@ namespace PyreP2P.Mod.UI
                 delaySel = _delaySelection;
                 localCode = _localCode;
                 localDirect = _localDirectEndpoint;
+                localDirectLabel = _localDirectLabel;
+                directOptionCount = _directOptions != null ? _directOptions.Count : 0;
+                directOptionIdx = _directOptionIndex;
                 stunSummary = _stunSummary;
                 copyFeedback = _copyFeedback;
                 remoteInput = _remoteInput;
@@ -947,7 +1006,7 @@ namespace PyreP2P.Mod.UI
             // Section 1: My Code / My IP:Port
             OverlayRenderer.DrawText(
                 sb,
-                directMode ? "YOUR LOCAL UDP ENDPOINT (SHARE WITH OPPONENT)" : "YOUR INVITE CODE (SHARE WITH OPPONENT)",
+                directMode ? $"YOUR UDP ENDPOINT — {localDirectLabel.ToUpperInvariant()} (SHARE WITH OPPONENT)" : "YOUR INVITE CODE (SHARE WITH OPPONENT)",
                 new Vector2(440, 290),
                 OverlayRenderer.TextGold,
                 Fonts.Menu,
@@ -1045,6 +1104,17 @@ namespace PyreP2P.Mod.UI
                     enabled: !isBusy,
                     selected: !directIsHost,
                     fontScale: 0.78f);
+
+                if (directOptionCount > 1)
+                {
+                    OverlayRenderer.DrawButton(
+                        sb,
+                        DirectCycleIpRect,
+                        $"Switch IP ({directOptionIdx + 1}/{directOptionCount}: {localDirectLabel})",
+                        !isBusy && OverlayRenderer.Contains(DirectCycleIpRect, mouse),
+                        enabled: !isBusy,
+                        fontScale: 0.72f);
+                }
             }
 
             // Section 3: Input Delay selector
@@ -1124,6 +1194,22 @@ namespace PyreP2P.Mod.UI
                 fontScale: 0.9f);
 
             DrawManager.End();
+        }
+
+        private static bool IsDifferentPrivateLanSubnet(IPAddress remoteIp, IPAddress localLanIp)
+        {
+            if (remoteIp == null || !StunClient.IsPrivateLanIPv4(remoteIp))
+            {
+                return false;
+            }
+            if (localLanIp == null || localLanIp.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
+            {
+                return false;
+            }
+            byte[] r = remoteIp.GetAddressBytes();
+            byte[] l = localLanIp.GetAddressBytes();
+            // Specifically flag 192.168.A.x vs 192.168.B.x mismatch (common when two friends paste home Wi-Fi IPs over internet)
+            return r[0] == 192 && r[1] == 168 && l[0] == 192 && l[1] == 168 && r[2] != l[2];
         }
 
         private static string TruncateMiddle(string text, int maxLen)
