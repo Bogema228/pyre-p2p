@@ -1,0 +1,10 @@
+ref/
+sandbox/
+logs/
+dist/
+bin/
+obj/
+.vs/
+*.exe
+*.dll
+*.pdb

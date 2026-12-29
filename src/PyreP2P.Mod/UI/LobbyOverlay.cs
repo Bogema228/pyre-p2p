@@ -1,0 +1,1139 @@
+using System;
+using System.Diagnostics;
+using System.Net;
+using System.Threading;
+using System.Threading.Tasks;
+using GSGE;
+using GSGE.Code.GUI.Input;
+using HarmonyLib;
+using Microsoft.Xna.Framework;
+using Microsoft.Xna.Framework.Graphics;
+using Microsoft.Xna.Framework.Input;
+using PyreP2P.Mod.Determinism;
+using PyreP2P.Mod.Lockstep;
+using PyreP2P.Mod.Net;
+
+namespace PyreP2P.Mod.UI
+{
+    public enum LobbyPhase
+    {
+        Closed,
+        DiscoveringNat,
+        Ready,
+        Punching,
+        Handshaking,
+        ConnectedHandoff,
+        Failed
+    }
+
+    /// <summary>
+    /// Pure-C# in-game P2P Lobby overlay rendered over the Main Menu via MonoGame DrawManager.
+    /// Handles background STUN discovery + 15s NAT keepalive, clipboard Base32 invite token copy/paste,
+    /// Auto (2-8f) or fixed (1-10f) delay selection, Direct IP:Port VPN fallback, hole-punching,
+    /// RTT ping measurement, handshake sync, and handoff into Pyre's native LocalMPScreen.
+    /// </summary>
+    public sealed class LobbyOverlay
+    {
+        public static readonly LobbyOverlay Instance = new LobbyOverlay();
+
+        // 1920x1080 virtual layout rects
+        private static readonly RectangleF PanelRect = new RectangleF(390, 100, 1140, 880);
+        private static readonly RectangleF TabStunRect = new RectangleF(440, 205, 505, 52);
+        private static readonly RectangleF TabDirectRect = new RectangleF(975, 205, 505, 52);
+
+        private static readonly RectangleF MyCodeBoxRect = new RectangleF(440, 315, 760, 60);
+        private static readonly RectangleF CopyMyCodeBtnRect = new RectangleF(1220, 315, 260, 60);
+
+        private static readonly RectangleF RemoteCodeBoxRect = new RectangleF(440, 445, 760, 60);
+        private static readonly RectangleF PasteRemoteBtnRect = new RectangleF(1220, 445, 260, 60);
+
+        private static readonly RectangleF DirectRoleHostRect = new RectangleF(440, 565, 230, 48);
+        private static readonly RectangleF DirectRoleJoinRect = new RectangleF(690, 565, 230, 48);
+
+        private static readonly RectangleF DelayDecBtnRect = new RectangleF(440, 645, 70, 54);
+        private static readonly RectangleF DelayValBoxRect = new RectangleF(525, 645, 360, 54);
+        private static readonly RectangleF DelayIncBtnRect = new RectangleF(900, 645, 70, 54);
+
+        private static readonly RectangleF StatusBoxRect = new RectangleF(440, 735, 1040, 74);
+
+        private static readonly RectangleF ConnectBtnRect = new RectangleF(440, 845, 505, 72);
+        private static readonly RectangleF CancelBtnRect = new RectangleF(975, 845, 505, 72);
+
+        private static readonly Action<double> SetScreenElapsedTime =
+            AccessTools.MethodDelegate<Action<double>>(AccessTools.PropertySetter(typeof(ScreenManager), nameof(ScreenManager.ElapsedTime)));
+
+        private static readonly Action<int> SetScreenFrame =
+            AccessTools.MethodDelegate<Action<int>>(AccessTools.PropertySetter(typeof(ScreenManager), nameof(ScreenManager.Frame)));
+
+        private readonly object _sync = new object();
+        private readonly byte[] _netSendBuf = new byte[PacketCodec.MaxPacketSize];
+        private readonly byte[] _netRecvBuf = new byte[PacketCodec.MaxPacketSize];
+
+        private ScreenManager _screenManager;
+        private StunUdpTransport _transport;
+        private int _sessionGeneration;
+
+        private LobbyPhase _phase = LobbyPhase.Closed;
+        private bool _directMode;
+        private bool _directIsHost = true;
+        private int _delaySelection = 0; // 0 = Auto, 1..10 = fixed frames
+
+        private string _localCode = string.Empty;
+        private string _localDirectEndpoint = string.Empty;
+        private string _stunSummary = "Discovering NAT...";
+        private string _copyFeedback = string.Empty;
+        private long _copyFeedbackExpiryMs;
+
+        private string _remoteInput = string.Empty;
+        private bool _remoteInputValid;
+        private string _remoteValidationText = "Paste opponent's PYRE-... code from clipboard";
+        private Color _remoteValidationColor = OverlayRenderer.TextMuted;
+
+        private string _statusText = string.Empty;
+        private Color _statusColor = OverlayRenderer.TextPrimary;
+        private Stopwatch _punchStopwatch;
+
+        // Handshake state (after PunchState.Connected)
+        private bool _resolvedIsPeerA;
+        private int _agreedSeed;
+        private int _agreedDelay;
+        private double _measuredRttMs;
+        private bool _hasRtt;
+        private int _rttSamples;
+        private uint _pingSeq;
+        private long _lastPingMs;
+        private long _lastHandshakeSendMs;
+        private bool _remoteHandshakeReady;
+        private bool _handshakeDone;
+        private Stopwatch _handshakeStopwatch;
+        private Stopwatch _handoffDelayStopwatch;
+        private bool _pendingHandoff;
+
+        // Edge detection
+        private bool _prevLeftDown;
+        private bool _prevEscDown;
+        private Vector2 _mouseVirtual;
+        private readonly Stopwatch _uiClock = Stopwatch.StartNew();
+
+        public bool IsOpen => _phase != LobbyPhase.Closed;
+        public LobbyPhase Phase => _phase;
+        public string LocalCode => _localCode;
+
+        private LobbyOverlay()
+        {
+        }
+
+        public void Open(ScreenManager screenManager)
+        {
+            lock (_sync)
+            {
+                // Tear down any lingering session or previous lobby socket cleanly
+                LockstepSession.TeardownCurrent(sendDisconnect: true);
+                TeardownTransportLocked();
+
+                _screenManager = screenManager ?? App.GetScreenManager();
+                _sessionGeneration++;
+                int gen = _sessionGeneration;
+
+                _phase = LobbyPhase.DiscoveringNat;
+                _directMode = false;
+                _directIsHost = true;
+                _delaySelection = 0; // Auto
+
+                _localCode = string.Empty;
+                _localDirectEndpoint = string.Empty;
+                _stunSummary = "Discovering NAT via STUN...";
+                _copyFeedback = string.Empty;
+                _remoteInput = string.Empty;
+                _remoteInputValid = false;
+                _remoteValidationText = "Click [Paste Opponent Code] to read from clipboard";
+                _remoteValidationColor = OverlayRenderer.TextMuted;
+
+                _statusText = "Discovering NAT...";
+                _statusColor = OverlayRenderer.TextAmber;
+                _punchStopwatch = null;
+                _handshakeStopwatch = null;
+                _handoffDelayStopwatch = null;
+                _pendingHandoff = false;
+
+                // Prime mouse/key edge state so the click that opened us doesn't immediately click a lobby button
+                _prevLeftDown = true;
+                _prevEscDown = Keyboard.GetState().IsKeyDown(Keys.Escape);
+
+                PeerLogger.Info($"[LOBBY] Opened Online P2P PvP Lobby (Gen={gen}). Starting background STUN discovery...");
+
+                StunServerEndpoint[] servers = ModEntry.ParseCustomStunServer(ModEntry.Config?.StunServer);
+                int requestedPort = ModEntry.Config != null ? ModEntry.Config.LocalPort : 0;
+
+                var transport = new StunUdpTransport(
+                    localPort: requestedPort,
+                    stunServers: servers,
+                    explicitIsPeerA: null,
+                    isHostHint: false,
+                    enableConsolePrompt: false);
+
+                _transport = transport;
+
+                Task.Run(() => RunBackgroundStunDiscovery(transport, gen));
+            }
+        }
+
+        public void CloseAndTeardown()
+        {
+            lock (_sync)
+            {
+                if (_phase == LobbyPhase.Closed)
+                {
+                    return;
+                }
+
+                PeerLogger.Info($"[LOBBY] Closing lobby and tearing down UDP socket (Phase={_phase}).");
+                _sessionGeneration++;
+                TeardownTransportLocked();
+                _phase = LobbyPhase.Closed;
+                _pendingHandoff = false;
+            }
+        }
+
+        private void RunBackgroundStunDiscovery(StunUdpTransport transport, int gen)
+        {
+            try
+            {
+                transport.Start();
+
+                StunClient.DetectLocalAddresses(out IPAddress lanV4, out _);
+                string lanStr = lanV4 != null ? $"{lanV4}:{transport.BoundLocalPort}" : $"127.0.0.1:{transport.BoundLocalPort}";
+
+                lock (_sync)
+                {
+                    if (gen != _sessionGeneration || _phase == LobbyPhase.Closed || _transport != transport)
+                    {
+                        try { transport.Dispose(); } catch { }
+                        return;
+                    }
+
+                    _localCode = transport.LocalToken ?? string.Empty;
+                    _localDirectEndpoint = lanStr;
+
+                    StunDiscoveryResult stun = transport.StunResult;
+                    if (stun != null && stun.Success)
+                    {
+                        _stunSummary = $"STUN OK via {stun.ServerUsed} ({stun.ElapsedMs} ms) | Public {stun.PublicEndPoint} | LAN {lanStr}";
+                        _statusText = "Ready — share your code and paste your opponent's code";
+                        _statusColor = OverlayRenderer.TextGreen;
+                    }
+                    else
+                    {
+                        string err = stun != null ? stun.Error : "no response";
+                        _stunSummary = $"STUN unavailable ({err}) | LAN {lanStr} (LAN / Direct IP:Port still available)";
+                        _statusText = "STUN unavailable — LAN code ready, or switch to Direct IP:Port";
+                        _statusColor = OverlayRenderer.TextAmber;
+                    }
+
+                    _phase = LobbyPhase.Ready;
+                    PeerLogger.Info($"[LOBBY] Discovery finished: {_stunSummary} | LocalToken={_localCode}");
+                }
+            }
+            catch (Exception ex)
+            {
+                lock (_sync)
+                {
+                    if (gen != _sessionGeneration || _phase == LobbyPhase.Closed)
+                    {
+                        try { transport.Dispose(); } catch { }
+                        return;
+                    }
+
+                    _phase = LobbyPhase.Failed;
+                    _stunSummary = "Socket/STUN initialization failed";
+                    _statusText = "Error: " + ex.Message;
+                    _statusColor = OverlayRenderer.TextRed;
+                    PeerLogger.Error("[LOBBY] STUN discovery failed: " + ex);
+                }
+            }
+        }
+
+        public void Update()
+        {
+            if (!IsOpen)
+            {
+                return;
+            }
+
+            // Read live mouse + Escape on main thread
+            MouseState ms = Mouse.State;
+            KeyboardState kb = Keyboard.GetState();
+
+            _mouseVirtual = Resolution.ScreenToVirtualCoordinates(ms.X, ms.Y);
+            bool leftDown = ms.LeftButton == ButtonState.Pressed;
+            bool leftClicked = leftDown && !_prevLeftDown;
+            _prevLeftDown = leftDown;
+
+            bool escDown = kb.IsKeyDown(Keys.Escape);
+            bool escPressed = escDown && !_prevEscDown;
+            _prevEscDown = escDown;
+
+            if (escPressed)
+            {
+                CloseAndTeardown();
+                return;
+            }
+
+            bool doHandoff = false;
+            StunUdpTransport handoffTransport = null;
+            bool handoffIsPeerA = false;
+            int handoffSeed = 0;
+            int handoffDelay = 3;
+            double handoffRtt = 0;
+            ScreenManager handoffScreenManager = null;
+
+            lock (_sync)
+            {
+                if (_phase == LobbyPhase.Closed)
+                {
+                    return;
+                }
+
+                // Handle button clicks
+                if (leftClicked)
+                {
+                    HandleClickLocked(_mouseVirtual);
+                    if (_phase == LobbyPhase.Closed)
+                    {
+                        return;
+                    }
+                }
+
+                // Clear expired copy feedback toast
+                if (!string.IsNullOrEmpty(_copyFeedback) && _uiClock.ElapsedMilliseconds >= _copyFeedbackExpiryMs)
+                {
+                    _copyFeedback = string.Empty;
+                }
+
+                // Pump STUN keepalive & hole-punching
+                if (_transport != null && _phase == LobbyPhase.Ready)
+                {
+                    _transport.FlushPendingSends();
+                }
+                else if (_transport != null && _phase == LobbyPhase.Punching)
+                {
+                    _transport.FlushPendingSends();
+                    int elapsedSec = _punchStopwatch != null ? (int)(_punchStopwatch.ElapsedMilliseconds / 1000L) : 0;
+
+                    if (_transport.State == PunchState.Connected)
+                    {
+                        BeginLobbyHandshakeLocked();
+                    }
+                    else if (_transport.State == PunchState.TimedOut || elapsedSec >= 60)
+                    {
+                        _phase = LobbyPhase.Failed;
+                        _statusText = "Hole-punch timed out (60s) — retry or use Direct IP:Port (ZeroTier/Tailscale)";
+                        _statusColor = OverlayRenderer.TextRed;
+                        PeerLogger.Error("[LOBBY] Hole-punch timed out after 60s.");
+                    }
+                    else
+                    {
+                        _statusText = $"Punching hole ({elapsedSec}s)... ({_transport.PunchesSent} probes sent)";
+                        _statusColor = OverlayRenderer.TextAmber;
+                    }
+                }
+                else if (_transport != null && _phase == LobbyPhase.Handshaking)
+                {
+                    PumpLobbyHandshakeLocked();
+                }
+                else if (_phase == LobbyPhase.ConnectedHandoff && _pendingHandoff)
+                {
+                    // Send a couple more HelloAcks during brief 150ms display so peer is guaranteed to advance too
+                    if (_transport != null)
+                    {
+                        SendLobbyHandshakePacketLocked(PacketType.HelloAck);
+                        _transport.FlushPendingSends();
+                    }
+
+                    if (_handoffDelayStopwatch != null && _handoffDelayStopwatch.ElapsedMilliseconds >= 150)
+                    {
+                        doHandoff = true;
+                        handoffTransport = _transport;
+                        _transport = null; // Transfer ownership to LockstepSession!
+                        handoffIsPeerA = _resolvedIsPeerA;
+                        handoffSeed = _agreedSeed;
+                        handoffDelay = _agreedDelay;
+                        handoffRtt = _measuredRttMs;
+                        handoffScreenManager = _screenManager ?? App.GetScreenManager();
+                        _pendingHandoff = false;
+                        _phase = LobbyPhase.Closed;
+                    }
+                }
+            }
+
+            if (doHandoff && handoffTransport != null)
+            {
+                CompleteHandoffToVersus(
+                    handoffScreenManager,
+                    handoffTransport,
+                    handoffIsPeerA,
+                    handoffSeed,
+                    handoffDelay,
+                    handoffRtt);
+            }
+        }
+
+        private void HandleClickLocked(Vector2 pt)
+        {
+            // Cancel / Back is always active
+            if (OverlayRenderer.Contains(CancelBtnRect, pt))
+            {
+                PeerLogger.Info("[LOBBY] Cancel / Back clicked.");
+                _sessionGeneration++;
+                TeardownTransportLocked();
+                _phase = LobbyPhase.Closed;
+                return;
+            }
+
+            bool isBusy = _phase == LobbyPhase.Punching || _phase == LobbyPhase.Handshaking || _phase == LobbyPhase.ConnectedHandoff;
+
+            // Mode toggle tabs
+            if (!isBusy && OverlayRenderer.Contains(TabStunRect, pt) && _directMode)
+            {
+                _directMode = false;
+                _remoteInput = string.Empty;
+                _remoteInputValid = false;
+                _remoteValidationText = "Click [Paste Opponent Code] to read from clipboard";
+                _remoteValidationColor = OverlayRenderer.TextMuted;
+                if (_phase == LobbyPhase.Failed && !string.IsNullOrEmpty(_localCode))
+                {
+                    _phase = LobbyPhase.Ready;
+                }
+                return;
+            }
+
+            if (!isBusy && OverlayRenderer.Contains(TabDirectRect, pt) && !_directMode)
+            {
+                _directMode = true;
+                _remoteInput = string.Empty;
+                _remoteInputValid = false;
+                _remoteValidationText = "Click [Paste IP:Port] (e.g. 192.168.1.25:51234 or 100.x.y.z:51234)";
+                _remoteValidationColor = OverlayRenderer.TextMuted;
+                if (_phase == LobbyPhase.Failed && _transport != null)
+                {
+                    _phase = LobbyPhase.Ready;
+                }
+                return;
+            }
+
+            // Copy My Code / My IP:Port
+            if (OverlayRenderer.Contains(CopyMyCodeBtnRect, pt))
+            {
+                string toCopy = _directMode ? _localDirectEndpoint : _localCode;
+                if (!string.IsNullOrWhiteSpace(toCopy))
+                {
+                    bool ok = ClipboardHelper.SetText(toCopy);
+                    _copyFeedback = ok ? "Copied to clipboard!" : "Clipboard busy — retry";
+                    _copyFeedbackExpiryMs = _uiClock.ElapsedMilliseconds + 2500;
+                    PeerLogger.Info($"[LOBBY] Copied local {(_directMode ? "endpoint" : "token")} to clipboard (ok={ok}): {toCopy}");
+                }
+                return;
+            }
+
+            if (isBusy)
+            {
+                return;
+            }
+
+            // Paste Opponent Code / IP:Port
+            if (OverlayRenderer.Contains(PasteRemoteBtnRect, pt))
+            {
+                string pasted = (ClipboardHelper.GetText() ?? string.Empty).Trim();
+                ValidateRemoteInputLocked(pasted);
+                return;
+            }
+
+            // Direct mode Host/Join toggle
+            if (_directMode)
+            {
+                if (OverlayRenderer.Contains(DirectRoleHostRect, pt))
+                {
+                    _directIsHost = true;
+                    return;
+                }
+                if (OverlayRenderer.Contains(DirectRoleJoinRect, pt))
+                {
+                    _directIsHost = false;
+                    return;
+                }
+            }
+
+            // Delay selector (- / +)
+            if (OverlayRenderer.Contains(DelayDecBtnRect, pt))
+            {
+                _delaySelection = (_delaySelection <= 0) ? 10 : (_delaySelection - 1);
+                return;
+            }
+            if (OverlayRenderer.Contains(DelayIncBtnRect, pt))
+            {
+                _delaySelection = (_delaySelection >= 10) ? 0 : (_delaySelection + 1);
+                return;
+            }
+
+            // Connect button
+            if (OverlayRenderer.Contains(ConnectBtnRect, pt) && CanConnectLocked())
+            {
+                BeginConnectLocked();
+            }
+        }
+
+        private void ValidateRemoteInputLocked(string pasted)
+        {
+            _remoteInput = pasted;
+
+            if (string.IsNullOrWhiteSpace(pasted))
+            {
+                _remoteInputValid = false;
+                _remoteValidationText = "Clipboard is empty";
+                _remoteValidationColor = OverlayRenderer.TextRed;
+                return;
+            }
+
+            if (_directMode)
+            {
+                if (StunUdpTransport.TryParseDirectEndPoint(pasted, out IPEndPoint ep))
+                {
+                    _remoteInputValid = true;
+                    _remoteValidationText = $"Ready: Direct UDP {ep}";
+                    _remoteValidationColor = OverlayRenderer.TextGreen;
+                    PeerLogger.Info($"[LOBBY] Validated direct endpoint from clipboard: {ep}");
+                }
+                else
+                {
+                    _remoteInputValid = false;
+                    _remoteValidationText = "Invalid IP:Port — expected e.g. 192.168.1.50:54321 or [ipv6]:54321";
+                    _remoteValidationColor = OverlayRenderer.TextRed;
+                }
+                return;
+            }
+
+            // STUN invite code mode: accept PYRE-... Base32 token (or direct IP:Port fallback too)
+            if (InviteToken.TryDecode(pasted, out InvitePayload payload, out string err))
+            {
+                if (_transport != null && payload.SessionId == _transport.LocalSessionId)
+                {
+                    _remoteInputValid = false;
+                    _remoteValidationText = "Invalid code: that is your own invite code!";
+                    _remoteValidationColor = OverlayRenderer.TextRed;
+                    return;
+                }
+
+                string candidatesDesc = DescribeCandidates(payload);
+                _remoteInputValid = true;
+                _remoteValidationText = $"Ready: {candidatesDesc}";
+                _remoteValidationColor = OverlayRenderer.TextGreen;
+                PeerLogger.Info($"[LOBBY] Validated opponent invite token from clipboard: {candidatesDesc} (RemoteSession={payload.SessionId:X8})");
+            }
+            else if (StunUdpTransport.TryParseDirectEndPoint(pasted, out IPEndPoint directEp))
+            {
+                _remoteInputValid = true;
+                _remoteValidationText = $"Ready: Direct IP:Port ({directEp})";
+                _remoteValidationColor = OverlayRenderer.TextGreen;
+                PeerLogger.Info($"[LOBBY] Accepted direct IP:Port pasted in STUN mode: {directEp}");
+            }
+            else
+            {
+                _remoteInputValid = false;
+                _remoteValidationText = $"Invalid code ({err})";
+                _remoteValidationColor = OverlayRenderer.TextRed;
+            }
+        }
+
+        private static string DescribeCandidates(InvitePayload p)
+        {
+            bool hasPub = p.PublicIPv4 != null;
+            bool hasLan = p.LanIPv4 != null;
+            bool hasV6 = p.IPv6 != null;
+
+            if (hasPub && hasLan && hasV6) return "Public + LAN + IPv6 candidates";
+            if (hasPub && hasLan) return "Public + LAN candidates";
+            if (hasPub && hasV6) return "Public + IPv6 candidates";
+            if (hasLan && hasV6) return "LAN + IPv6 candidates";
+            if (hasPub) return "Public candidate";
+            if (hasLan) return "LAN candidate";
+            if (hasV6) return "IPv6 candidate";
+            return "No candidates";
+        }
+
+        private bool CanConnectLocked()
+        {
+            return (_phase == LobbyPhase.Ready || _phase == LobbyPhase.Failed) &&
+                   _transport != null &&
+                   _remoteInputValid &&
+                   !string.IsNullOrWhiteSpace(_remoteInput);
+        }
+
+        private void BeginConnectLocked()
+        {
+            if (_transport == null || !_remoteInputValid)
+            {
+                return;
+            }
+
+            if (!_transport.TryApplyRemoteTokenOrDirect(_remoteInput))
+            {
+                _phase = LobbyPhase.Failed;
+                _statusText = "Failed to apply opponent code / endpoint";
+                _statusColor = OverlayRenderer.TextRed;
+                return;
+            }
+
+            _punchStopwatch = Stopwatch.StartNew();
+            _phase = LobbyPhase.Punching;
+            _statusText = _directMode ? "Contacting direct endpoint..." : "Punching hole (0s)...";
+            _statusColor = OverlayRenderer.TextAmber;
+            PeerLogger.Info($"[LOBBY] Connect started (DirectMode={_directMode}, DelaySelection={(_delaySelection == 0 ? "Auto" : _delaySelection.ToString())}).");
+
+            if (_transport.State == PunchState.Connected)
+            {
+                BeginLobbyHandshakeLocked();
+            }
+        }
+
+        private void BeginLobbyHandshakeLocked()
+        {
+            _phase = LobbyPhase.Handshaking;
+            _resolvedIsPeerA = _directMode ? _directIsHost : _transport.ResolvedIsPeerA;
+            _agreedSeed = ((Environment.TickCount ^ (int)_transport.LocalSessionId) & 0x7FFFFFFF);
+            if (_agreedSeed == 0) _agreedSeed = 1337;
+            _agreedDelay = _delaySelection == 0 ? 3 : _delaySelection;
+            _measuredRttMs = 0.0;
+            _hasRtt = false;
+            _rttSamples = 0;
+            _pingSeq = 0;
+            _lastPingMs = -1000;
+            _lastHandshakeSendMs = -1000;
+            _remoteHandshakeReady = false;
+            _handshakeDone = false;
+            _handshakeStopwatch = Stopwatch.StartNew();
+
+            _statusText = "Hole punched! Measuring RTT & syncing handshake...";
+            _statusColor = OverlayRenderer.TextAmber;
+
+            PeerLogger.Info($"[LOBBY] Connected at UDP layer ({_transport.LockedRemoteEndPoint}, {_transport.LockedCandidateTag}). Role={(_resolvedIsPeerA ? "P1/A" : "P2/B")}. Starting RTT ping check + lobby handshake...");
+        }
+
+        private void PumpLobbyHandshakeLocked()
+        {
+            if (_transport == null || _handshakeStopwatch == null)
+            {
+                return;
+            }
+
+            long elapsedMs = _handshakeStopwatch.ElapsedMilliseconds;
+            if (elapsedMs > 15000)
+            {
+                _phase = LobbyPhase.Failed;
+                _statusText = "Handshake timed out (15s) — opponent may have cancelled";
+                _statusColor = OverlayRenderer.TextRed;
+                PeerLogger.Error("[LOBBY] Lobby handshake timed out after 15s.");
+                return;
+            }
+
+            // Phase A of handshake: send Ping probes every 60ms until 3 RTT samples collected (or 400ms elapsed)
+            bool rttPhaseComplete = _rttSamples >= 3 || (_hasRtt && elapsedMs >= 300) || elapsedMs >= 500;
+            if (!rttPhaseComplete && elapsedMs - _lastPingMs >= 60)
+            {
+                var ping = new PingPacket
+                {
+                    Type = PacketType.Ping,
+                    PeerId = (byte)(_resolvedIsPeerA ? 0 : 1),
+                    Sequence = ++_pingSeq,
+                    TimestampTicks = Stopwatch.GetTimestamp()
+                };
+                int pn = PacketCodec.WritePing(_netSendBuf, in ping);
+                _transport.Send(_netSendBuf, pn);
+                _lastPingMs = elapsedMs;
+            }
+
+            // Once RTT phase completes, compute Auto delay (if Peer A) and send Hello/HelloAck every 50ms
+            if (rttPhaseComplete && elapsedMs - _lastHandshakeSendMs >= 50)
+            {
+                if (_resolvedIsPeerA)
+                {
+                    _agreedDelay = _delaySelection == 0
+                        ? DelayCalculator.ComputeAutoDelayFrames(_measuredRttMs)
+                        : _delaySelection;
+                }
+                SendLobbyHandshakePacketLocked(_remoteHandshakeReady ? PacketType.HelloAck : PacketType.Hello);
+                _lastHandshakeSendMs = elapsedMs;
+            }
+
+            _transport.FlushPendingSends();
+
+            int len;
+            while ((len = _transport.Receive(_netRecvBuf)) > 0)
+            {
+                if (!PacketCodec.TryPeekType(_netRecvBuf, len, out PacketType type))
+                {
+                    continue;
+                }
+
+                byte localPeerId = (byte)(_resolvedIsPeerA ? 0 : 1);
+
+                if (type == PacketType.Ping || type == PacketType.Pong)
+                {
+                    if (PacketCodec.TryReadPing(_netRecvBuf, len, out PingPacket pkt) && pkt.PeerId != localPeerId)
+                    {
+                        if (type == PacketType.Ping)
+                        {
+                            var pong = new PingPacket
+                            {
+                                Type = PacketType.Pong,
+                                PeerId = localPeerId,
+                                Sequence = pkt.Sequence,
+                                TimestampTicks = pkt.TimestampTicks
+                            };
+                            int n = PacketCodec.WritePing(_netSendBuf, in pong);
+                            _transport.Send(_netSendBuf, n);
+                        }
+                        else
+                        {
+                            double sampleMs = (Stopwatch.GetTimestamp() - pkt.TimestampTicks) * 1000.0 / Stopwatch.Frequency;
+                            if (sampleMs >= 0.0 && sampleMs < 5000.0)
+                            {
+                                _measuredRttMs = _hasRtt ? (_measuredRttMs * 0.5 + sampleMs * 0.5) : sampleMs;
+                                _hasRtt = true;
+                                _rttSamples++;
+                            }
+                        }
+                    }
+                }
+                else if (type == PacketType.Hello || type == PacketType.HelloAck)
+                {
+                    if (PacketCodec.TryReadHandshake(_netRecvBuf, len, out HandshakePacket hs) &&
+                        hs.PeerId != localPeerId &&
+                        hs.BarrierId == 0)
+                    {
+                        if (hs.ReadyFlag != 0)
+                        {
+                            _remoteHandshakeReady = true;
+                        }
+
+                        if (!_resolvedIsPeerA && hs.PeerId == 0)
+                        {
+                            _agreedSeed = hs.MatchSeed;
+                            _agreedDelay = Math.Max(1, Math.Min(15, (int)hs.DelayFrames));
+                            if (!_hasRtt && hs.MeasuredRttMs > 0)
+                            {
+                                _measuredRttMs = hs.MeasuredRttMs;
+                                _hasRtt = true;
+                            }
+                        }
+
+                        if (type == PacketType.Hello && rttPhaseComplete)
+                        {
+                            SendLobbyHandshakePacketLocked(PacketType.HelloAck);
+                        }
+
+                        if (rttPhaseComplete && _remoteHandshakeReady)
+                        {
+                            _handshakeDone = true;
+                        }
+                    }
+                }
+            }
+
+            if (_handshakeDone)
+            {
+                for (int i = 0; i < 3; i++)
+                {
+                    SendLobbyHandshakePacketLocked(PacketType.HelloAck);
+                }
+                _transport.FlushPendingSends();
+
+                _phase = LobbyPhase.ConnectedHandoff;
+                _pendingHandoff = true;
+                _handoffDelayStopwatch = Stopwatch.StartNew();
+                _statusText = $"Connected — {Math.Round(_measuredRttMs):F0} ms RTT (Delay {_agreedDelay}f) — Entering Versus...";
+                _statusColor = OverlayRenderer.TextGreen;
+                PeerLogger.Info($"[LOBBY] Handshake complete! Role={(_resolvedIsPeerA ? "P1/A" : "P2/B")}, Seed={_agreedSeed}, Delay={_agreedDelay}f, RTT={_measuredRttMs:F1}ms");
+            }
+        }
+
+        private void SendLobbyHandshakePacketLocked(PacketType type)
+        {
+            var hs = new HandshakePacket
+            {
+                Type = type,
+                PeerId = (byte)(_resolvedIsPeerA ? 0 : 1),
+                MatchSeed = _agreedSeed,
+                DelayFrames = (byte)_agreedDelay,
+                ReadyFlag = 1,
+                BarrierId = 0,
+                MeasuredRttMs = (ushort)Math.Max(0, Math.Min(65535, (int)Math.Round(_measuredRttMs)))
+            };
+            int n = PacketCodec.WriteHandshake(_netSendBuf, in hs);
+            _transport.Send(_netSendBuf, n);
+        }
+
+        private static void CompleteHandoffToVersus(
+            ScreenManager screenManager,
+            StunUdpTransport transport,
+            bool isPeerA,
+            int matchSeed,
+            int delayFrames,
+            double rttMs)
+        {
+            try
+            {
+                // Enforce identical LocalMPScreen initial ConfigOptions on both peers regardless of local save profile
+                ConfigOptions.LocalMP = true;
+                ConfigOptions.LocalMPReady = false;
+                ConfigOptions.LocalMPNeedSpoilerWarning = false;
+                ConfigOptions.LocalMPHumanTeamA = true;
+                ConfigOptions.LocalMPHumanTeamB = true;
+                ConfigOptions.LocalMPTeamADraft = true;
+                ConfigOptions.LocalMPTeamBDraft = true;
+                ConfigOptions.LocalMPTeamAIndex = 1;
+                ConfigOptions.LocalMPTeamBIndex = 2;
+                ConfigOptions.LocalMPTeamAPyreHealth = 100;
+                ConfigOptions.LocalMPTeamBPyreHealth = 100;
+                ConfigOptions.LocalMPMap = "MatchSiteA";
+                ConfigOptions.LocalMPIntroPresentation = "LocalMP_Intro_Short";
+                ConfigOptions.LocalMPUseItems = false;
+                ConfigOptions.LocalMPUseConstellations = false;
+                ConfigOptions.LocalMPCharacterLevel = 1;
+                ConfigOptions.LocalMPMouseIndex = 0;
+                ConfigOptions.PlayerOneAI = false;
+                ConfigOptions.PlayerTwoAI = false;
+                ConfigOptions.DisableFluidWorkerThread = true;
+                ConfigOptions.UseMouse = true;
+                ConfigOptions.DirectControl = true;
+                ConfigOptions.AllowControlHotSwap = false;
+
+                // Synchronize menu clocks & PRNG before opening LocalMPScreen
+                SetScreenElapsedTime?.Invoke(0.0);
+                SetScreenFrame?.Invoke(0);
+                if (ScriptManager.LuaInterface != null)
+                {
+                    try { ScriptManager.LuaInterface.DoString("_screenTime = 0;"); } catch { }
+                }
+
+                LockstepSession.AttachFromLobby(
+                    ModEntry.Config,
+                    transport,
+                    isPeerA,
+                    matchSeed,
+                    delayFrames,
+                    rttMs);
+
+                MatchHudOverlay.Instance.NotifyOnlineVersusEntered();
+
+                if (screenManager != null)
+                {
+                    screenManager.AddScreen("LocalMPScreen");
+                }
+
+                PeerLogger.Info($"[LOBBY_HANDOFF] Opened native LocalMPScreen on Peer-{(isPeerA ? "A" : "B")} (Seed={matchSeed}, Delay={delayFrames}f, RTT={rttMs:F1}ms).");
+            }
+            catch (Exception ex)
+            {
+                PeerLogger.Error("[LOBBY_HANDOFF] Failed transitioning to LocalMPScreen: " + ex);
+                LockstepSession.TeardownCurrent(sendDisconnect: true);
+                try { transport.Dispose(); } catch { }
+            }
+        }
+
+        private void TeardownTransportLocked()
+        {
+            if (_transport != null)
+            {
+                try { _transport.Dispose(); } catch { }
+                _transport = null;
+            }
+        }
+
+        public void Draw(SpriteBatch sb)
+        {
+            if (!IsOpen || sb == null)
+            {
+                return;
+            }
+
+            LobbyPhase phase;
+            bool directMode;
+            bool directIsHost;
+            int delaySel;
+            string localCode;
+            string localDirect;
+            string stunSummary;
+            string copyFeedback;
+            string remoteInput;
+            string remoteValidation;
+            Color remoteValidationColor;
+            string statusText;
+            Color statusColor;
+            bool canConnect;
+            Vector2 mouse;
+
+            lock (_sync)
+            {
+                if (_phase == LobbyPhase.Closed)
+                {
+                    return;
+                }
+
+                phase = _phase;
+                directMode = _directMode;
+                directIsHost = _directIsHost;
+                delaySel = _delaySelection;
+                localCode = _localCode;
+                localDirect = _localDirectEndpoint;
+                stunSummary = _stunSummary;
+                copyFeedback = _copyFeedback;
+                remoteInput = _remoteInput;
+                remoteValidation = _remoteValidationText;
+                remoteValidationColor = _remoteValidationColor;
+                statusText = _statusText;
+                statusColor = _statusColor;
+                canConnect = CanConnectLocked();
+                mouse = _mouseVirtual;
+            }
+
+            bool isBusy = phase == LobbyPhase.Punching || phase == LobbyPhase.Handshaking || phase == LobbyPhase.ConnectedHandoff;
+
+            DrawManager.Begin(sb);
+
+            // Fullscreen dark scrim
+            DrawManager.DrawRectangle(sb, new RectangleF(0, 0, 1920, 1080), new Color(6, 8, 14, 200));
+
+            // Main modal panel
+            OverlayRenderer.DrawPanel(sb, PanelRect, OverlayRenderer.PanelBg, OverlayRenderer.GoldBorder, 2.5f);
+
+            // Header
+            OverlayRenderer.DrawText(
+                sb,
+                "ONLINE P2P PVP  —  LOCKSTEP LOBBY",
+                new Vector2(960, 142),
+                OverlayRenderer.TextGold,
+                Fonts.UiText,
+                0.95f,
+                Justification.CENTER);
+
+            OverlayRenderer.DrawText(
+                sb,
+                stunSummary,
+                new Vector2(960, 180),
+                OverlayRenderer.TextMuted,
+                Fonts.Debug,
+                0.78f,
+                Justification.CENTER);
+
+            // Mode tabs
+            OverlayRenderer.DrawButton(
+                sb,
+                TabStunRect,
+                "STUN Invite Code (Internet / LAN)",
+                !isBusy && OverlayRenderer.Contains(TabStunRect, mouse),
+                enabled: !isBusy,
+                selected: !directMode,
+                fontScale: 0.8f);
+
+            OverlayRenderer.DrawButton(
+                sb,
+                TabDirectRect,
+                "Direct IP:Port (ZeroTier / Tailscale / LAN)",
+                !isBusy && OverlayRenderer.Contains(TabDirectRect, mouse),
+                enabled: !isBusy,
+                selected: directMode,
+                fontScale: 0.8f);
+
+            // Section 1: My Code / My IP:Port
+            OverlayRenderer.DrawText(
+                sb,
+                directMode ? "YOUR LOCAL UDP ENDPOINT (SHARE WITH OPPONENT)" : "YOUR INVITE CODE (SHARE WITH OPPONENT)",
+                new Vector2(440, 290),
+                OverlayRenderer.TextGold,
+                Fonts.Menu,
+                0.72f);
+
+            OverlayRenderer.DrawPanel(sb, MyCodeBoxRect, OverlayRenderer.PanelInnerBg, OverlayRenderer.SubtleBorder, 1.5f);
+            string myDisplay = directMode
+                ? (string.IsNullOrEmpty(localDirect) ? "Binding local UDP port..." : localDirect)
+                : (string.IsNullOrEmpty(localCode) ? "Discovering NAT..." : localCode);
+
+            OverlayRenderer.DrawText(
+                sb,
+                myDisplay,
+                new Vector2(MyCodeBoxRect.X + 18, MyCodeBoxRect.Y + MyCodeBoxRect.Height * 0.5f),
+                string.IsNullOrEmpty(localCode) && !directMode ? OverlayRenderer.TextAmber : Color.White,
+                Fonts.Debug,
+                1.18f);
+
+            OverlayRenderer.DrawButton(
+                sb,
+                CopyMyCodeBtnRect,
+                directMode ? "Copy My IP:Port" : "Copy My Code",
+                OverlayRenderer.Contains(CopyMyCodeBtnRect, mouse),
+                enabled: !string.IsNullOrEmpty(directMode ? localDirect : localCode),
+                fontScale: 0.82f);
+
+            if (!string.IsNullOrEmpty(copyFeedback))
+            {
+                OverlayRenderer.DrawText(
+                    sb,
+                    copyFeedback,
+                    new Vector2(CopyMyCodeBtnRect.X + CopyMyCodeBtnRect.Width * 0.5f, CopyMyCodeBtnRect.Y + 78),
+                    OverlayRenderer.TextGreen,
+                    Fonts.Debug,
+                    0.95f,
+                    Justification.CENTER);
+            }
+
+            // Section 2: Opponent Code / IP:Port
+            OverlayRenderer.DrawText(
+                sb,
+                directMode ? "OPPONENT IP:PORT (FROM CLIPBOARD)" : "OPPONENT INVITE CODE (FROM CLIPBOARD)",
+                new Vector2(440, 420),
+                OverlayRenderer.TextGold,
+                Fonts.Menu,
+                0.72f);
+
+            OverlayRenderer.DrawPanel(sb, RemoteCodeBoxRect, OverlayRenderer.PanelInnerBg, OverlayRenderer.SubtleBorder, 1.5f);
+            string remoteDisplay = string.IsNullOrEmpty(remoteInput)
+                ? (directMode ? "<no IP:Port pasted>" : "<no opponent code pasted>")
+                : TruncateMiddle(remoteInput, 48);
+
+            OverlayRenderer.DrawText(
+                sb,
+                remoteDisplay,
+                new Vector2(RemoteCodeBoxRect.X + 18, RemoteCodeBoxRect.Y + RemoteCodeBoxRect.Height * 0.5f),
+                string.IsNullOrEmpty(remoteInput) ? OverlayRenderer.TextMuted : Color.White,
+                Fonts.Debug,
+                1.15f);
+
+            OverlayRenderer.DrawButton(
+                sb,
+                PasteRemoteBtnRect,
+                directMode ? "Paste IP:Port" : "Paste Opponent Code",
+                !isBusy && OverlayRenderer.Contains(PasteRemoteBtnRect, mouse),
+                enabled: !isBusy,
+                fontScale: 0.78f);
+
+            // Inline validation feedback
+            OverlayRenderer.DrawText(
+                sb,
+                remoteValidation,
+                new Vector2(445, 528),
+                remoteValidationColor,
+                Fonts.Debug,
+                1.0f);
+
+            // Direct mode role toggle
+            if (directMode)
+            {
+                OverlayRenderer.DrawButton(
+                    sb,
+                    DirectRoleHostRect,
+                    "Role: Host (P1)",
+                    !isBusy && OverlayRenderer.Contains(DirectRoleHostRect, mouse),
+                    enabled: !isBusy,
+                    selected: directIsHost,
+                    fontScale: 0.78f);
+
+                OverlayRenderer.DrawButton(
+                    sb,
+                    DirectRoleJoinRect,
+                    "Role: Join (P2)",
+                    !isBusy && OverlayRenderer.Contains(DirectRoleJoinRect, mouse),
+                    enabled: !isBusy,
+                    selected: !directIsHost,
+                    fontScale: 0.78f);
+            }
+
+            // Section 3: Input Delay selector
+            OverlayRenderer.DrawText(
+                sb,
+                "LOCKSTEP INPUT DELAY",
+                new Vector2(440, 624),
+                OverlayRenderer.TextGold,
+                Fonts.Menu,
+                0.72f);
+
+            OverlayRenderer.DrawButton(
+                sb,
+                DelayDecBtnRect,
+                "-",
+                !isBusy && OverlayRenderer.Contains(DelayDecBtnRect, mouse),
+                enabled: !isBusy,
+                fontScale: 1.0f);
+
+            OverlayRenderer.DrawPanel(sb, DelayValBoxRect, OverlayRenderer.PanelInnerBg, OverlayRenderer.SubtleBorder, 1.5f);
+            string delayLabel = delaySel == 0
+                ? "Delay: Auto (2-8 frames)"
+                : $"Delay: {delaySel} frame{(delaySel == 1 ? "" : "s")} ({delaySel * 16.67:F0} ms)";
+
+            OverlayRenderer.DrawText(
+                sb,
+                delayLabel,
+                new Vector2(DelayValBoxRect.X + DelayValBoxRect.Width * 0.5f, DelayValBoxRect.Y + DelayValBoxRect.Height * 0.5f),
+                Color.White,
+                Fonts.Menu,
+                0.82f,
+                Justification.CENTER);
+
+            OverlayRenderer.DrawButton(
+                sb,
+                DelayIncBtnRect,
+                "+",
+                !isBusy && OverlayRenderer.Contains(DelayIncBtnRect, mouse),
+                enabled: !isBusy,
+                fontScale: 1.0f);
+
+            OverlayRenderer.DrawText(
+                sb,
+                "Auto: ceil((RTT/2)/16.67)+1, clamped 2-8f",
+                new Vector2(990, 672),
+                OverlayRenderer.TextMuted,
+                Fonts.Debug,
+                0.92f);
+
+            // Section 4: Live Status bar
+            OverlayRenderer.DrawPanel(sb, StatusBoxRect, OverlayRenderer.PanelInnerBg, statusColor, 1.5f);
+            OverlayRenderer.DrawText(
+                sb,
+                statusText,
+                new Vector2(StatusBoxRect.X + StatusBoxRect.Width * 0.5f, StatusBoxRect.Y + StatusBoxRect.Height * 0.5f),
+                statusColor,
+                Fonts.Menu,
+                0.88f,
+                Justification.CENTER);
+
+            // Action Buttons: Connect & Cancel/Back
+            OverlayRenderer.DrawButton(
+                sb,
+                ConnectBtnRect,
+                isBusy ? "Connecting..." : "Connect",
+                canConnect && OverlayRenderer.Contains(ConnectBtnRect, mouse),
+                enabled: canConnect,
+                accent: true,
+                fontScale: 0.95f);
+
+            OverlayRenderer.DrawButton(
+                sb,
+                CancelBtnRect,
+                "Cancel / Back  (Esc)",
+                OverlayRenderer.Contains(CancelBtnRect, mouse),
+                enabled: true,
+                fontScale: 0.9f);
+
+            DrawManager.End();
+        }
+
+        private static string TruncateMiddle(string text, int maxLen)
+        {
+            if (string.IsNullOrEmpty(text) || text.Length <= maxLen)
+            {
+                return text;
+            }
+            int half = (maxLen - 3) / 2;
+            return text.Substring(0, half) + "..." + text.Substring(text.Length - half);
+        }
+    }
+}
