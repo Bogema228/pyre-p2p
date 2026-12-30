@@ -92,8 +92,14 @@ namespace PyreP2P.Mod.UI
 
         private string _remoteInput = string.Empty;
         private bool _remoteInputValid;
-        private string _remoteValidationText = "Paste opponent's PYRE-... code from clipboard";
+        private bool _remoteFieldFocused = true;
+        private string _remoteValidationText = "Type, press Ctrl+V, or click [Paste Opponent Code]";
         private Color _remoteValidationColor = OverlayRenderer.TextMuted;
+
+        // Keyboard typing & backspace repeat state
+        private KeyboardState _prevKb;
+        private long _backspaceHoldStartMs;
+        private long _backspaceLastRepeatMs;
 
         private string _statusText = string.Empty;
         private Color _statusColor = OverlayRenderer.TextPrimary;
@@ -156,8 +162,12 @@ namespace PyreP2P.Mod.UI
                 _copyFeedback = string.Empty;
                 _remoteInput = string.Empty;
                 _remoteInputValid = false;
-                _remoteValidationText = "Click [Paste Opponent Code] to read from clipboard";
+                _remoteFieldFocused = true;
+                _remoteValidationText = "Type, press Ctrl+V, or click [Paste Opponent Code]";
                 _remoteValidationColor = OverlayRenderer.TextMuted;
+                _prevKb = Keyboard.GetState();
+                _backspaceHoldStartMs = 0;
+                _backspaceLastRepeatMs = 0;
 
                 _statusText = "Discovering NAT...";
                 _statusColor = OverlayRenderer.TextAmber;
@@ -329,9 +339,14 @@ namespace PyreP2P.Mod.UI
                     HandleClickLocked(_mouseVirtual);
                     if (_phase == LobbyPhase.Closed)
                     {
+                        _prevKb = kb;
                         return;
                     }
                 }
+
+                // Handle live keyboard editing in the Opponent Code / IP:Port field
+                HandleKeyboardInputLocked(kb);
+                _prevKb = kb;
 
                 // Clear expired copy feedback toast
                 if (!string.IsNullOrEmpty(_copyFeedback) && _uiClock.ElapsedMilliseconds >= _copyFeedbackExpiryMs)
@@ -431,8 +446,12 @@ namespace PyreP2P.Mod.UI
                 _directMode = false;
                 _remoteInput = string.Empty;
                 _remoteInputValid = false;
-                _remoteValidationText = "Click [Paste Opponent Code] to read from clipboard";
+                _remoteFieldFocused = true;
+                _remoteValidationText = "Type, press Ctrl+V, or click [Paste Opponent Code]";
                 _remoteValidationColor = OverlayRenderer.TextMuted;
+                _prevKb = Keyboard.GetState();
+                _backspaceHoldStartMs = 0;
+                _backspaceLastRepeatMs = 0;
                 if (_phase == LobbyPhase.Failed && !string.IsNullOrEmpty(_localCode))
                 {
                     _phase = LobbyPhase.Ready;
@@ -445,7 +464,8 @@ namespace PyreP2P.Mod.UI
                 _directMode = true;
                 _remoteInput = string.Empty;
                 _remoteInputValid = false;
-                _remoteValidationText = "Click [Paste IP:Port] (e.g. 192.168.1.25:51234 or 100.x.y.z:51234)";
+                _remoteFieldFocused = true;
+                _remoteValidationText = "Type IP:Port, press Ctrl+V, or click [Paste IP:Port] (e.g. 100.x.y.z:51234)";
                 _remoteValidationColor = OverlayRenderer.TextMuted;
                 if (_phase == LobbyPhase.Failed && _transport != null)
                 {
@@ -470,16 +490,28 @@ namespace PyreP2P.Mod.UI
 
             if (isBusy)
             {
+                _remoteFieldFocused = false;
+                return;
+            }
+
+            // Click inside Opponent Code / IP:Port box focuses it for direct typing
+            if (OverlayRenderer.Contains(RemoteCodeBoxRect, pt))
+            {
+                _remoteFieldFocused = true;
                 return;
             }
 
             // Paste Opponent Code / IP:Port
             if (OverlayRenderer.Contains(PasteRemoteBtnRect, pt))
             {
+                _remoteFieldFocused = true;
                 string pasted = (ClipboardHelper.GetText() ?? string.Empty).Trim();
-                ValidateRemoteInputLocked(pasted);
+                ValidateRemoteInputLocked(pasted, fromPaste: true);
                 return;
             }
+
+            // Clicking elsewhere unfocuses the text field
+            _remoteFieldFocused = false;
 
             // Direct mode Host/Join toggle & interface cycler
             if (_directMode)
@@ -523,21 +555,204 @@ namespace PyreP2P.Mod.UI
             }
         }
 
-        private void ValidateRemoteInputLocked(string pasted)
+        private void HandleKeyboardInputLocked(KeyboardState kb)
         {
-            _remoteInput = pasted;
+            bool isBusy = _phase == LobbyPhase.Punching || _phase == LobbyPhase.Handshaking || _phase == LobbyPhase.ConnectedHandoff;
+            if (isBusy || !_remoteFieldFocused)
+            {
+                _backspaceHoldStartMs = 0;
+                return;
+            }
 
-            if (string.IsNullOrWhiteSpace(pasted))
+            bool ctrlDown = kb.IsKeyDown(Keys.LeftControl) || kb.IsKeyDown(Keys.RightControl);
+            bool shiftDown = kb.IsKeyDown(Keys.LeftShift) || kb.IsKeyDown(Keys.RightShift);
+            long nowMs = _uiClock.ElapsedMilliseconds;
+
+            // Ctrl+V: Paste from clipboard directly into focused input box
+            if (ctrlDown && WasKeyJustPressed(kb, Keys.V))
+            {
+                string pasted = (ClipboardHelper.GetText() ?? string.Empty).Trim();
+                ValidateRemoteInputLocked(pasted, fromPaste: true);
+                return;
+            }
+
+            // Ctrl+C: Copy current typed text
+            if (ctrlDown && WasKeyJustPressed(kb, Keys.C))
+            {
+                if (!string.IsNullOrEmpty(_remoteInput))
+                {
+                    ClipboardHelper.SetText(_remoteInput);
+                }
+                return;
+            }
+
+            // Delete or Ctrl+Backspace clears the entire field
+            if (WasKeyJustPressed(kb, Keys.Delete) || (ctrlDown && WasKeyJustPressed(kb, Keys.Back)))
+            {
+                if (!string.IsNullOrEmpty(_remoteInput))
+                {
+                    ValidateRemoteInputLocked(string.Empty, fromPaste: false);
+                }
+                _backspaceHoldStartMs = 0;
+                return;
+            }
+
+            // Enter submits Connect if input is valid
+            if (WasKeyJustPressed(kb, Keys.Enter))
+            {
+                if (CanConnectLocked())
+                {
+                    _remoteFieldFocused = false;
+                    BeginConnectLocked();
+                }
+                return;
+            }
+
+            // Backspace with smooth hold-to-repeat
+            if (kb.IsKeyDown(Keys.Back))
+            {
+                bool shouldDelete = false;
+                if (!_prevKb.IsKeyDown(Keys.Back))
+                {
+                    shouldDelete = true;
+                    _backspaceHoldStartMs = nowMs;
+                    _backspaceLastRepeatMs = nowMs;
+                }
+                else if (_backspaceHoldStartMs > 0 &&
+                         (nowMs - _backspaceHoldStartMs) >= 350 &&
+                         (nowMs - _backspaceLastRepeatMs) >= 40)
+                {
+                    shouldDelete = true;
+                    _backspaceLastRepeatMs = nowMs;
+                }
+
+                if (shouldDelete && _remoteInput.Length > 0)
+                {
+                    ValidateRemoteInputLocked(_remoteInput.Substring(0, _remoteInput.Length - 1), fromPaste: false);
+                }
+            }
+            else
+            {
+                _backspaceHoldStartMs = 0;
+            }
+
+            if (ctrlDown)
+            {
+                return;
+            }
+
+            // Printable characters (A-Z, 0-9, -, ., :, [, ])
+            bool modified = false;
+            string updated = _remoteInput;
+
+            foreach (Keys key in kb.GetPressedKeys())
+            {
+                if (_prevKb.IsKeyDown(key))
+                {
+                    continue;
+                }
+
+                if (updated.Length >= 96)
+                {
+                    break;
+                }
+
+                if (TryMapKeyToChar(key, shiftDown, _directMode, out char ch))
+                {
+                    updated += ch;
+                    modified = true;
+                }
+            }
+
+            if (modified)
+            {
+                ValidateRemoteInputLocked(updated, fromPaste: false);
+            }
+        }
+
+        private bool WasKeyJustPressed(KeyboardState kb, Keys key)
+        {
+            return kb.IsKeyDown(key) && !_prevKb.IsKeyDown(key);
+        }
+
+        private static bool TryMapKeyToChar(Keys key, bool shiftDown, bool directMode, out char ch)
+        {
+            ch = '\0';
+
+            if (key >= Keys.A && key <= Keys.Z)
+            {
+                char upper = (char)('A' + (key - Keys.A));
+                ch = (!directMode || shiftDown) ? upper : char.ToLowerInvariant(upper);
+                return true;
+            }
+
+            if (key >= Keys.D0 && key <= Keys.D9)
+            {
+                if (shiftDown)
+                {
+                    return false;
+                }
+                ch = (char)('0' + (key - Keys.D0));
+                return true;
+            }
+
+            if (key >= Keys.NumPad0 && key <= Keys.NumPad9)
+            {
+                ch = (char)('0' + (key - Keys.NumPad0));
+                return true;
+            }
+
+            switch (key)
+            {
+                case Keys.OemMinus:
+                case Keys.Subtract:
+                    ch = '-';
+                    return true;
+                case Keys.OemPeriod:
+                case Keys.Decimal:
+                    ch = '.';
+                    return true;
+                case Keys.OemSemicolon:
+                    // Always map to ':' since ';' is never used in invite codes or IP:Port
+                    ch = ':';
+                    return true;
+                case Keys.OemOpenBrackets:
+                    ch = '[';
+                    return true;
+                case Keys.OemCloseBrackets:
+                    ch = ']';
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        private void ValidateRemoteInputLocked(string rawInput, bool fromPaste)
+        {
+            _remoteInput = rawInput ?? string.Empty;
+            string trimmed = _remoteInput.Trim();
+
+            if (string.IsNullOrWhiteSpace(trimmed))
             {
                 _remoteInputValid = false;
-                _remoteValidationText = "Clipboard is empty";
-                _remoteValidationColor = OverlayRenderer.TextRed;
+                if (fromPaste)
+                {
+                    _remoteValidationText = "Clipboard is empty";
+                    _remoteValidationColor = OverlayRenderer.TextRed;
+                }
+                else
+                {
+                    _remoteValidationText = _directMode
+                        ? "Type IP:Port, press Ctrl+V, or click [Paste IP:Port] (e.g. 100.x.y.z:51234)"
+                        : "Type, press Ctrl+V, or click [Paste Opponent Code]";
+                    _remoteValidationColor = OverlayRenderer.TextMuted;
+                }
                 return;
             }
 
             if (_directMode)
             {
-                if (StunUdpTransport.TryParseDirectEndPoint(pasted, out IPEndPoint ep))
+                if (StunUdpTransport.TryParseDirectEndPoint(trimmed, out IPEndPoint ep))
                 {
                     _remoteInputValid = true;
                     if (IsDifferentPrivateLanSubnet(ep.Address, _localLanIp))
@@ -550,7 +765,10 @@ namespace PyreP2P.Mod.UI
                         _remoteValidationText = $"Ready: Direct UDP {ep}";
                         _remoteValidationColor = OverlayRenderer.TextGreen;
                     }
-                    PeerLogger.Info($"[LOBBY] Validated direct endpoint from clipboard: {ep}");
+                    if (fromPaste)
+                    {
+                        PeerLogger.Info($"[LOBBY] Validated direct endpoint from clipboard: {ep}");
+                    }
                 }
                 else
                 {
@@ -562,7 +780,7 @@ namespace PyreP2P.Mod.UI
             }
 
             // STUN invite code mode: accept PYRE-... Base32 token (or direct IP:Port fallback too)
-            if (InviteToken.TryDecode(pasted, out InvitePayload payload, out string err))
+            if (InviteToken.TryDecode(trimmed, out InvitePayload payload, out string err))
             {
                 if (_transport != null && payload.SessionId == _transport.LocalSessionId)
                 {
@@ -576,14 +794,20 @@ namespace PyreP2P.Mod.UI
                 _remoteInputValid = true;
                 _remoteValidationText = $"Ready: {candidatesDesc}";
                 _remoteValidationColor = OverlayRenderer.TextGreen;
-                PeerLogger.Info($"[LOBBY] Validated opponent invite token from clipboard: {candidatesDesc} (RemoteSession={payload.SessionId:X8})");
+                if (fromPaste)
+                {
+                    PeerLogger.Info($"[LOBBY] Validated opponent invite token from clipboard: {candidatesDesc} (RemoteSession={payload.SessionId:X8})");
+                }
             }
-            else if (StunUdpTransport.TryParseDirectEndPoint(pasted, out IPEndPoint directEp))
+            else if (StunUdpTransport.TryParseDirectEndPoint(trimmed, out IPEndPoint directEp))
             {
                 _remoteInputValid = true;
                 _remoteValidationText = $"Ready: Direct IP:Port ({directEp})";
                 _remoteValidationColor = OverlayRenderer.TextGreen;
-                PeerLogger.Info($"[LOBBY] Accepted direct IP:Port pasted in STUN mode: {directEp}");
+                if (fromPaste)
+                {
+                    PeerLogger.Info($"[LOBBY] Accepted direct IP:Port pasted in STUN mode: {directEp}");
+                }
             }
             else
             {
@@ -921,6 +1145,7 @@ namespace PyreP2P.Mod.UI
             string stunSummary;
             string copyFeedback;
             string remoteInput;
+            bool remoteFocused;
             string remoteValidation;
             Color remoteValidationColor;
             string statusText;
@@ -947,6 +1172,7 @@ namespace PyreP2P.Mod.UI
                 stunSummary = _stunSummary;
                 copyFeedback = _copyFeedback;
                 remoteInput = _remoteInput;
+                remoteFocused = _remoteFieldFocused;
                 remoteValidation = _remoteValidationText;
                 remoteValidationColor = _remoteValidationColor;
                 statusText = _statusText;
@@ -1045,25 +1271,52 @@ namespace PyreP2P.Mod.UI
                     Justification.CENTER);
             }
 
-            // Section 2: Opponent Code / IP:Port
+            // Section 2: Opponent Code / IP:Port (editable text box + Paste button)
             OverlayRenderer.DrawText(
                 sb,
-                directMode ? "OPPONENT IP:PORT (FROM CLIPBOARD)" : "OPPONENT INVITE CODE (FROM CLIPBOARD)",
+                directMode ? "OPPONENT IP:PORT (CLICK TO TYPE, CTRL+V, OR PASTE)" : "OPPONENT INVITE CODE (CLICK TO TYPE, CTRL+V, OR PASTE)",
                 new Vector2(440, 420),
                 OverlayRenderer.TextGold,
                 Fonts.Menu,
                 0.72f);
 
-            OverlayRenderer.DrawPanel(sb, RemoteCodeBoxRect, OverlayRenderer.PanelInnerBg, OverlayRenderer.SubtleBorder, 1.5f);
-            string remoteDisplay = string.IsNullOrEmpty(remoteInput)
-                ? (directMode ? "<no IP:Port pasted>" : "<no opponent code pasted>")
-                : TruncateMiddle(remoteInput, 48);
+            bool remoteHovered = !isBusy && OverlayRenderer.Contains(RemoteCodeBoxRect, mouse);
+            bool showCaret = !isBusy && remoteFocused && ((_uiClock.ElapsedMilliseconds / 500L) % 2L == 0L);
+            Color boxFill = (!isBusy && remoteFocused) ? new Color(28, 36, 54, 245) : OverlayRenderer.PanelInnerBg;
+            Color boxBorder = (!isBusy && remoteFocused)
+                ? OverlayRenderer.GoldBorder
+                : (remoteHovered ? new Color(150, 130, 90, 235) : OverlayRenderer.SubtleBorder);
+
+            OverlayRenderer.DrawPanel(sb, RemoteCodeBoxRect, boxFill, boxBorder, (!isBusy && remoteFocused) ? 2.2f : 1.5f);
+
+            string remoteDisplay;
+            Color remoteTextColor;
+            if (string.IsNullOrEmpty(remoteInput))
+            {
+                if (!isBusy && remoteFocused)
+                {
+                    remoteDisplay = (showCaret ? "| " : "  ") + (directMode ? "Type IP:Port or press Ctrl+V..." : "Type code or press Ctrl+V...");
+                }
+                else
+                {
+                    remoteDisplay = directMode ? "<click to type IP:Port or Paste>" : "<click to type code or Paste>";
+                }
+                remoteTextColor = OverlayRenderer.TextMuted;
+            }
+            else
+            {
+                string visible = (!isBusy && remoteFocused)
+                    ? FormatEditableTail(remoteInput, 46)
+                    : TruncateMiddle(remoteInput, 48);
+                remoteDisplay = (!isBusy && remoteFocused && showCaret) ? (visible + "|") : visible;
+                remoteTextColor = Color.White;
+            }
 
             OverlayRenderer.DrawText(
                 sb,
                 remoteDisplay,
                 new Vector2(RemoteCodeBoxRect.X + 18, RemoteCodeBoxRect.Y + RemoteCodeBoxRect.Height * 0.5f),
-                string.IsNullOrEmpty(remoteInput) ? OverlayRenderer.TextMuted : Color.White,
+                remoteTextColor,
                 Fonts.Debug,
                 1.15f);
 
@@ -1210,6 +1463,15 @@ namespace PyreP2P.Mod.UI
             byte[] l = localLanIp.GetAddressBytes();
             // Specifically flag 192.168.A.x vs 192.168.B.x mismatch (common when two friends paste home Wi-Fi IPs over internet)
             return r[0] == 192 && r[1] == 168 && l[0] == 192 && l[1] == 168 && r[2] != l[2];
+        }
+
+        private static string FormatEditableTail(string text, int maxLen)
+        {
+            if (string.IsNullOrEmpty(text) || text.Length <= maxLen)
+            {
+                return text;
+            }
+            return "..." + text.Substring(text.Length - (maxLen - 3));
         }
 
         private static string TruncateMiddle(string text, int maxLen)
